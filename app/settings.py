@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     MANAGER_PHONES: str | None = ""
     SUBSCRIBER_PHONES: str | None = ""
 
+    DATABASE_URL: str
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     def allowlist(self) -> dict[str, set[str]]:
