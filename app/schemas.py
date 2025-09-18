@@ -20,7 +20,6 @@ class Channel(str, Enum):
 # Users
 # ======================
 
-# E.164: +<código-país><número>, total 8–15 dígitos
 E164 = constr(pattern=r"^\+[1-9]\d{7,14}$")
 
 class UserCreate(BaseModel):
@@ -37,7 +36,7 @@ class UserOut(BaseModel):
     created_at: datetime
 
     class Config:
-        from_attributes = True  # pydantic v2
+        from_attributes = True
 
 
 # ======================
