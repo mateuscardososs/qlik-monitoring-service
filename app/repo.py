@@ -1,193 +1,121 @@
 from __future__ import annotations
+
+from typing import Dict, List
+
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-from sqlalchemy import select, and_
-from sqlalchemy.exc import IntegrityError
-from fastapi import HTTPException
 
-from . import models, schemas
-
-
-# ---------- Helpers ----------
-def _safe_commit(db: Session):
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise
+from .database import (
+    Panel,
+    PanelHash,
+    PanelSnapshot,
+    Phone,
+    PhonePanelPermission,
+    get_session,
+)
+from .settings import PermissionLevel
 
 
-# =========================
-# Users
-# =========================
-def create_user(db: Session, payload: schemas.UserCreate) -> models.User:
-    # Idempotente pelo phone_e164 (unique)
-    existing = db.execute(
-        select(models.User).where(models.User.phone_e164 == payload.phone_e164)
-    ).scalar_one_or_none()
-    if existing:
-        return existing
+class Repo:
+    """Repository wrapper exposing higher level persistence helpers."""
 
-    user = models.User(
-        phone_e164=payload.phone_e164,
-        name=payload.name,
-        role=payload.role.value if hasattr(payload.role, "value") else payload.role,
-    )
-    db.add(user)
-    _safe_commit(db)
-    db.refresh(user)
-    return user
+    def __init__(self, session: Session | None = None) -> None:
+        self.session = session or get_session()
+        self._owns_session = session is None
 
+    def __enter__(self) -> "Repo":
+        return self
 
-def list_users(db: Session) -> list[models.User]:
-    return db.execute(select(models.User).order_by(models.User.id)).scalars().all()
+    def __exit__(self, exc_type, exc, tb) -> None:  # pragma: no cover - context manager plumbing
+        self.close()
 
+    # Panels -----------------------------------------------------------------
+    def get_or_create_panel(self, file_name: str, panel_name: str) -> Panel:
+        stmt = select(Panel).where(Panel.file_name == file_name)
+        panel = self.session.scalars(stmt).first()
+        if panel:
+            if panel.name != panel_name:
+                panel.name = panel_name
+            return panel
+        panel = Panel(file_name=file_name, name=panel_name)
+        self.session.add(panel)
+        self.session.flush()
+        return panel
 
-# =========================
-# Qlik App
-# =========================
-def create_app(db: Session, payload: schemas.QlikAppCreate) -> models.QlikApp:
-    # Idempotente por app_id (unique)
-    existing = db.execute(
-        select(models.QlikApp).where(models.QlikApp.app_id == payload.app_id)
-    ).scalar_one_or_none()
-    if existing:
-        return existing
+    # Hashes -----------------------------------------------------------------
+    def get_panel_hash(self, panel_id: int) -> str | None:
+        stmt = select(PanelHash.sha256).where(PanelHash.panel_id == panel_id)
+        return self.session.scalars(stmt).first()
 
-    app = models.QlikApp(name=payload.name, app_id=payload.app_id)
-    db.add(app)
-    _safe_commit(db)
-    db.refresh(app)
-    return app
+    def upsert_panel_hash(self, panel_id: int, sha256: str) -> None:
+        stmt = select(PanelHash).where(PanelHash.panel_id == panel_id)
+        record = self.session.scalars(stmt).first()
+        if record:
+            record.sha256 = sha256
+            return
+        self.session.add(PanelHash(panel_id=panel_id, sha256=sha256))
 
+    # Snapshots ---------------------------------------------------------------
+    def get_panel_snapshot(self, panel_id: int) -> Dict | None:
+        stmt = select(PanelSnapshot.data).where(PanelSnapshot.panel_id == panel_id)
+        return self.session.scalars(stmt).first()
 
-def list_apps(db: Session) -> list[models.QlikApp]:
-    return db.execute(select(models.QlikApp).order_by(models.QlikApp.id)).scalars().all()
+    def upsert_panel_snapshot(self, panel_id: int, data: Dict) -> None:
+        stmt = select(PanelSnapshot).where(PanelSnapshot.panel_id == panel_id)
+        record = self.session.scalars(stmt).first()
+        if record:
+            record.data = data
+            return
+        self.session.add(PanelSnapshot(panel_id=panel_id, data=data))
 
+    # Phones & permissions ----------------------------------------------------
+    def get_or_create_phone(self, phone_e164: str) -> Phone:
+        stmt = select(Phone).where(Phone.phone_e164 == phone_e164)
+        phone = self.session.scalars(stmt).first()
+        if phone:
+            return phone
+        phone = Phone(phone_e164=phone_e164)
+        self.session.add(phone)
+        self.session.flush()
+        return phone
 
-# =========================
-# Qlik Sheet
-# =========================
-def create_sheet(db: Session, payload: schemas.QlikSheetCreate) -> models.QlikSheet:
-    app: models.QlikApp | None = db.get(models.QlikApp, payload.app_db_id)
-    if not app:
-        raise HTTPException(status_code=404, detail="App não encontrado.")
-
-    # Unique (app_db_id, sheet_id)
-    existing = db.execute(
-        select(models.QlikSheet).where(
-            and_(
-                models.QlikSheet.app_id_fk == payload.app_db_id,
-                models.QlikSheet.sheet_id == payload.sheet_id,
+    def set_phone_permission(self, phone: Phone, panel: Panel, level: PermissionLevel) -> None:
+        stmt = select(PhonePanelPermission).where(
+            PhonePanelPermission.phone_id == phone.id,
+            PhonePanelPermission.panel_id == panel.id,
+        )
+        permission = self.session.scalars(stmt).first()
+        if permission:
+            permission.permission_level = level.value
+            return
+        self.session.add(
+            PhonePanelPermission(
+                phone_id=phone.id,
+                panel_id=panel.id,
+                permission_level=level.value,
             )
         )
-    ).scalar_one_or_none()
-    if existing:
-        return existing
 
-    sheet = models.QlikSheet(
-        app_id_fk=payload.app_db_id,
-        sheet_id=payload.sheet_id,
-        title=payload.title,
-    )
-    db.add(sheet)
-    _safe_commit(db)
-    db.refresh(sheet)
-    return sheet
-
-
-def list_sheets(db: Session) -> list[models.QlikSheet]:
-    return db.execute(select(models.QlikSheet).order_by(models.QlikSheet.id)).scalars().all()
-
-
-# =========================
-# Qlik Object
-# =========================
-def create_object(db: Session, payload: schemas.QlikObjectCreate) -> models.QlikObject:
-    sheet: models.QlikSheet | None = db.get(models.QlikSheet, payload.sheet_db_id)
-    if not sheet:
-        raise HTTPException(status_code=404, detail="Sheet não encontrado.")
-
-    # Unique (sheet_db_id, object_id)
-    existing = db.execute(
-        select(models.QlikObject).where(
-            and_(
-                models.QlikObject.sheet_id_fk == payload.sheet_db_id,
-                models.QlikObject.object_id == payload.object_id,
-            )
+    def get_authorized_phones(self, panel_id: int, min_level: PermissionLevel) -> List[Dict[str, str]]:
+        stmt = (
+            select(Phone.phone_e164, PhonePanelPermission.permission_level)
+            .join(PhonePanelPermission, Phone.id == PhonePanelPermission.phone_id)
+            .where(PhonePanelPermission.panel_id == panel_id)
         )
-    ).scalar_one_or_none()
-    if existing:
-        return existing
-
-    obj = models.QlikObject(
-        sheet_id_fk=payload.sheet_db_id,
-        object_id=payload.object_id,
-        title=payload.title,
-    )
-    db.add(obj)
-    _safe_commit(db)
-    db.refresh(obj)
-    return obj
-
-
-def list_objects(db: Session) -> list[models.QlikObject]:
-    return db.execute(select(models.QlikObject).order_by(models.QlikObject.id)).scalars().all()
-
-
-# =========================
-# Subscription
-# =========================
-def create_subscription(db: Session, payload: schemas.SubscriptionCreate) -> models.Subscription:
-    user = db.get(models.User, payload.user_id_fk)
-    if not user:
-        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
-
-    obj = db.get(models.QlikObject, payload.object_id_fk)
-    if not obj:
-        raise HTTPException(status_code=404, detail="Objeto não encontrado.")
-
-    # Unique (user_id_fk, object_id_fk, channel)
-    existing = db.execute(
-        select(models.Subscription).where(
-            and_(
-                models.Subscription.user_id_fk == payload.user_id_fk,
-                models.Subscription.object_id_fk == payload.object_id_fk,
-                models.Subscription.channel
-                == (payload.channel.value if hasattr(payload.channel, "value") else payload.channel),
-            )
+        authorized: List[Dict[str, str]] = []
+        for phone_e164, level_value in self.session.execute(stmt):
+            level = PermissionLevel.from_string(level_value, default=PermissionLevel.NIVEL3)
+            if level.allows(min_level):
+                authorized.append({
+                    "phone_e164": phone_e164,
+                    "permission_level": level.value,
+                })
+        authorized.sort(
+            key=lambda item: PermissionLevel.from_string(item["permission_level"]).weight,
+            reverse=True,
         )
-    ).scalar_one_or_none()
-    if existing:
-        # Se estiver desativada e o payload pede active=True, reativa
-        if payload.active and not existing.active:
-            existing.active = True
-            _safe_commit(db)
-            db.refresh(existing)
-        return existing
+        return authorized
 
-    sub = models.Subscription(
-        user_id_fk=payload.user_id_fk,
-        object_id_fk=payload.object_id_fk,
-        channel=payload.channel.value if hasattr(payload.channel, "value") else payload.channel,
-        active=payload.active,
-    )
-    db.add(sub)
-    _safe_commit(db)
-    db.refresh(sub)
-    return sub
-
-
-def list_subscriptions(db: Session) -> list[models.Subscription]:
-    return db.execute(select(models.Subscription).order_by(models.Subscription.id)).scalars().all()
-
-
-# =========================
-# Join útil para /qlik/read
-# =========================
-def get_object_joined(db: Session, object_db_id: int):
-    obj = db.get(models.QlikObject, object_db_id)
-    if not obj:
-        return None
-    sheet = db.get(models.QlikSheet, obj.sheet_id_fk) if obj else None
-    app = db.get(models.QlikApp, sheet.app_id_fk) if sheet else None
-    return (obj, sheet, app)
+    def close(self) -> None:
+        if self._owns_session:
+            self.session.close()
