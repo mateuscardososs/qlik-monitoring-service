@@ -1,202 +1,236 @@
-# app/main.py
-
 from __future__ import annotations
-import os
-from fastapi import FastAPI, Depends, HTTPException, Query
-from sqlalchemy.orm import Session
-from sqlalchemy.exc import IntegrityError
 
-from .database import Base, engine, get_db
-from . import models, schemas, repo
-from .qlik_client import QlikClient
-from .settings import settings
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List
 
-app = FastAPI(title="API BI → Qlik → WhatsApp (core)")
+import requests
+from sqlalchemy.orm import Session, sessionmaker
 
-@app.on_event("startup")
-def on_startup() -> None:
-    Base.metadata.create_all(bind=engine)
+from .database import Base, create_engine_from_url, create_session_factory
+from .qlik_client import CheckResult, check_one_qvf
+from .repo import Repo
+from .settings import PermissionLevel, Settings, load_settings
 
-# =============================================================================
-# Helpers
-# =============================================================================
-def make_qlik_client() -> QlikClient:
-    return QlikClient(
-        host=settings.QLIK_HOST,
-        virtual_proxy=settings.QLIK_VPROXY,
-        cert_root=settings.ROOT_CERT_PATH,
-        cert_client=settings.CLIENT_CERT_PATH,
-        cert_key=settings.CLIENT_KEY_PATH,
-        xqlik_user=settings.XQLIK_USER,
+OK_LEVEL = logging.INFO + 5
+
+
+class ExtraAwareFormatter(logging.Formatter):
+    """Formatter that injects default values for optional log extras."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        if not hasattr(record, "panel_id"):
+            record.panel_id = "-"
+        if not hasattr(record, "file_name"):
+            record.file_name = "-"
+        return super().format(record)
+
+
+def configure_logging() -> None:
+    """Configure structured logging for the service with contextual fields."""
+
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        ExtraAwareFormatter(
+            "%(asctime)s %(levelname)s %(name)s panel_id=%(panel_id)s file=%(file_name)s %(message)s"
+        )
     )
 
-# =============================================================================
-# Health & Users (sem alterações)
-# =============================================================================
-@app.get("/health")
-def health():
-    return {"status": "ok"}
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.handlers.clear()
+    root.addHandler(handler)
 
-@app.post("/users", response_model=schemas.UserOut)
-def create_user(payload: schemas.UserCreate, db: Session = Depends(get_db)):
-    # ... (código existente)
+    logging.addLevelName(OK_LEVEL, "OK")
+
+
+logger = logging.getLogger(__name__)
+
+
+def _log_ok(message: str, *args, **kwargs) -> None:
+    if logger.isEnabledFor(OK_LEVEL):
+        logger.log(OK_LEVEL, message, *args, **kwargs)
+
+
+def _list_qvf_files(directory: Path) -> List[Path]:
+    files = sorted(directory.glob("*.qvf"))
+    return files
+
+
+def _get_authorized(
+    session_factory: sessionmaker[Session],
+    panel_id: int,
+    min_level: PermissionLevel,
+) -> List[Dict[str, str]]:
+    session = session_factory()
     try:
-        return repo.create_user(db, payload)
-    except IntegrityError as e:
-        db.rollback()
-        raise HTTPException(status_code=400, detail=f"Erro ao gravar usuário: {str(e.orig)}")
-
-@app.get("/users", response_model=list[schemas.UserOut])
-def list_users(db: Session = Depends(get_db)):
-    return repo.list_users(db)
-
-# =============================================================================
-# Qlik: Apps / Sheets / Objects
-# =============================================================================
-@app.post("/qlik/apps", response_model=schemas.QlikAppOut)
-def create_app(payload: schemas.QlikAppCreate, db: Session = Depends(get_db)):
-    # NOTA: Esta rota apenas REGISTRA um app que JÁ EXISTE no Qlik.
-    return repo.create_app(db, payload)
-
-@app.get("/qlik/apps", response_model=list[schemas.QlikAppOut])
-def list_apps(db: Session = Depends(get_db)):
-    return repo.list_apps(db)
+        repo = Repo(session)
+        return repo.get_authorized_phones(panel_id, min_level)
+    finally:
+        session.close()
 
 
-@app.post("/qlik/sheets", response_model=schemas.QlikSheetOut)
-def create_sheet(payload: schemas.QlikSheetCreate, db: Session = Depends(get_db)):
-    app_db = repo.get_app(db, payload.app_db_id)
-    if not app_db:
-        raise HTTPException(status_code=404, detail=f"App com id (banco) {payload.app_db_id} não encontrado.")
+def _log_diff_details(result: CheckResult) -> None:
+    diff = result.diff
+    context = {"panel_id": result.panel_id, "file_name": result.file_name}
 
-    client = make_qlik_client()
-    try:
-        qlik_sheet_info = client.create_sheet_in_app(
-            app_id=app_db.app_id, 
-            sheet_title=payload.title
+    added = diff.get("added", [])
+    removed = diff.get("removed", [])
+    changed = diff.get("changed", [])
+
+    if not added and not removed and not changed:
+        logger.info("Diff vazio para o painel", extra=context)
+        return
+
+    for entry in added:
+        logger.info(
+            "Arquivo adicionado: %s (size=%s crc=%s)",
+            entry.get("filename"),
+            entry.get("file_size"),
+            entry.get("crc"),
+            extra=context,
         )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Erro ao criar sheet no Qlik: {e}")
+    for entry in removed:
+        logger.info(
+            "Arquivo removido: %s (size=%s crc=%s)",
+            entry.get("filename"),
+            entry.get("file_size"),
+            entry.get("crc"),
+            extra=context,
+        )
+    for entry in changed:
+        before = entry.get("before", {})
+        after = entry.get("after", {})
+        logger.info(
+            "Arquivo alterado: %s (size %s -> %s, crc %s -> %s)",
+            entry.get("filename"),
+            before.get("file_size"),
+            after.get("file_size"),
+            before.get("crc"),
+            after.get("crc"),
+            extra=context,
+        )
 
-    new_sheet_qlik_id = qlik_sheet_info.get("qInfo", {}).get("qId")
-    if not new_sheet_qlik_id:
-        raise HTTPException(status_code=500, detail="Qlik não retornou um ID para a nova sheet.")
-    
-    # Assume que o schema `QlikSheetCreate` tem um campo `sheet_id` para o ID do Qlik
-    payload_to_db = payload.model_dump()
-    payload_to_db["sheet_id"] = new_sheet_qlik_id
-    
-    # Assumindo que você terá um schema específico ou ajustará o repo.
-    # Se repo.create_sheet espera um objeto Pydantic, é bom criar um schema para isso.
-    # Ex: repo.create_sheet(db, schemas.QlikSheetCreateInternal(**payload_to_db))
-    return repo.create_sheet(db, payload_to_db)
 
-
-@app.get("/qlik/sheets", response_model=list[schemas.QlikSheetOut])
-def list_sheets(db: Session = Depends(get_db)):
-    return repo.list_sheets(db)
-
-
-@app.post("/qlik/objects", response_model=schemas.QlikObjectOut)
-def create_object(payload: schemas.QlikObjectCreate, db: Session = Depends(get_db)):
-    join = repo.get_sheet_joined(db, payload.sheet_db_id)
-    if not join:
-        raise HTTPException(status_code=404, detail=f"Sheet com id (banco) {payload.sheet_db_id} não encontrada.")
-    sheet_db, app_db = join
-    
-    # Definição de um KPI genérico. Adapte conforme a necessidade.
-    object_properties = {
-        "qInfo": {"qType": "kpi"},
-        "qMetaDef": {"title": payload.title},
-        "qHyperCubeDef": {
-            "qMeasures": [{"qDef": {"qDef": payload.object_id}}]
-        }
+def _build_payload(result: CheckResult, authorized: Iterable[Dict[str, str]]) -> Dict[str, Any]:
+    return {
+        "panel": {
+            "id": result.panel_id,
+            "name": result.panel_name,
+            "file_name": result.file_name,
+        },
+        "triggered_at": datetime.now(timezone.utc).isoformat(),
+        "sha256": result.sha256,
+        "previous_snapshot": result.previous_snapshot,
+        "current_snapshot": result.current_snapshot,
+        "diff": result.diff,
+        "authorized_phones": list(authorized),
+        "instrucoes": "Gerar texto breve e executivo com mudanças (de → para) e percentuais.",
     }
-    client = make_qlik_client()
+
+
+def notify_webhook(settings: Settings, payload: Dict[str, Any], context: Dict[str, Any]) -> None:
+    headers = {"Content-Type": "application/json"}
+    if settings.gemini_api_key:
+        headers["Authorization"] = f"Bearer {settings.gemini_api_key}"
+
     try:
-        qlik_object_info = client.create_generic_object(
-            app_id=app_db.app_id, 
-            object_properties=object_properties
+        response = requests.post(
+            settings.gemini_webhook_url,
+            json=payload,
+            headers=headers,
+            timeout=settings.http_timeout,
         )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Erro ao criar objeto no Qlik: {e}")
-
-    new_object_qlik_id = qlik_object_info.get("qInfo", {}).get("qId")
-    if not new_object_qlik_id:
-        raise HTTPException(status_code=500, detail="Qlik não retornou um ID para o novo objeto.")
-        
-    payload_to_db = payload.model_dump()
-    payload_to_db["object_id"] = new_object_qlik_id
-
-    return repo.create_object(db, payload_to_db)
+        response.raise_for_status()
+        _log_ok("Webhook disparado com sucesso / status=%s", response.status_code, extra=context)
+    except requests.RequestException as exc:
+        logger.error("Falha ao chamar webhook: %s", exc, extra=context)
 
 
-@app.get("/qlik/objects", response_model=list[schemas.QlikObjectOut])
-def list_objects(db: Session = Depends(get_db)):
-    return repo.list_objects(db)
+def _process_result(
+    result: CheckResult,
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+) -> None:
+    context = {"panel_id": result.panel_id, "file_name": result.file_name}
+
+    if result.first_run:
+        logger.info("Primeira captura registrada para o painel", extra=context)
+        return
+
+    if result.skip_notification:
+        if result.current_snapshot.get("error") == "invalid_qvf":
+            logger.warning("Snapshot invalido detectado; notificacao ignorada", extra=context)
+        else:
+            logger.info("Sem diferencas relevantes para notificar", extra=context)
+        return
+
+    _log_diff_details(result)
+
+    authorized = _get_authorized(session_factory, result.panel_id, settings.default_min_permission)
+    if not authorized:
+        logger.warning(
+            "Painel sem destinatarios autorizados (>= %s)",
+            settings.default_min_permission.value,
+            extra=context,
+        )
+        return
+
+    if not settings.gemini_webhook_url:
+        logger.warning("Webhook Gemini nao configurado; envio pulado", extra=context)
+        return
+
+    payload = _build_payload(result, authorized)
+    notify_webhook(settings, payload, context)
 
 
-# =============================================================================
-# Subscriptions & Leitura de KPI (sem alterações)
-# =============================================================================
-@app.post("/subscriptions", response_model=schemas.SubscriptionOut)
-def create_subscription(payload: schemas.SubscriptionCreate, db: Session = Depends(get_db)):
-    # ... (código existente)
+def run_all() -> None:
+    configure_logging()
+    settings = load_settings()
+
+    engine = create_engine_from_url(settings.database_url)
+    Base.metadata.create_all(engine)
+    session_factory = create_session_factory(engine)
+
+    qvf_dir = settings.qvf_dir_path
     try:
-        return repo.create_subscription(db, payload)
-    except IntegrityError as e:
-        db.rollback()
-        raise HTTPException(status_code=400, detail=f"Erro ao gravar assinatura: {str(e.orig)}")
+        qvf_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.error(
+            "Nao foi possivel garantir diretorio de QVF: %s",
+            exc,
+            extra={"panel_id": "-", "file_name": str(qvf_dir)},
+        )
+        return
 
-@app.get("/subscriptions", response_model=list[schemas.SubscriptionOut])
-def list_subscriptions(db: Session = Depends(get_db)):
-    return repo.list_subscriptions(db)
+    files = _list_qvf_files(qvf_dir)
+    if not files:
+        logger.info("Nenhum arquivo QVF encontrado", extra={"panel_id": "-", "file_name": str(qvf_dir)})
+        return
 
-@app.get("/debug/qlik/{app_id}", response_model=schemas.KPIValue)
-def debug_kpi(
-    app_id: str,
-    object_id: str = Query(..., description="ID do objeto/KPI no Qlik"),
-):
-    # ... (código existente)
-    client = make_qlik_client()
-    try:
-        out = client.get_kpi_value(app_id=app_id, object_id=object_id)
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Erro ao consultar Qlik: {e}")
+    for path in files:
+        context = {"panel_id": "-", "file_name": path.name}
+        logger.info("Processando arquivo", extra=context)
+        try:
+            result = check_one_qvf(str(path), session_factory=session_factory)
+        except FileNotFoundError:
+            logger.warning("Arquivo nao encontrado", extra=context)
+            continue
+        except Exception as exc:
+            logger.error("Falha ao processar arquivo: %s", exc, extra=context)
+            continue
 
-    return schemas.KPIValue(
-        name=out.get("name") or object_id,
-        value=out.get("value"),
-        text=out.get("text"),
-    )
+        if result is None:
+            logger.info("Nenhuma alteracao detectada", extra=context)
+            continue
 
-@app.post("/qlik/read", response_model=schemas.KPIValue)
-def read_kpi(body: schemas.QlikReadRequest, db: Session = Depends(get_db)):
-    # ... (código existente)
-    app_id = body.app_id
-    object_id = body.object_id
+        _process_result(result, settings, session_factory)
 
-    if body.object_db_id and not (app_id and object_id):
-        join = repo.get_object_joined(db, body.object_db_id)
-        if not join:
-            raise HTTPException(status_code=404, detail="Objeto não encontrado no banco.")
-        obj, sheet, app = join
-        if not (obj and sheet and app):
-            raise HTTPException(status_code=400, detail="Relação app/sheet/object inconsistente.")
-        app_id = app.app_id
-        object_id = obj.object_id
 
-    if not (app_id and object_id):
-        raise HTTPException(status_code=422, detail="Informe (app_id e object_id) ou (object_db_id).")
+def main() -> None:
+    run_all()
 
-    client = make_qlik_client()
-    try:
-        out = client.get_kpi_value(app_id=app_id, object_id=object_id)
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Erro ao consultar Qlik: {e}")
 
-    return schemas.KPIValue(
-        name=out.get("name") or object_id,
-        value=out.get("value"),
-        text=out.get("text"),
-    )
+if __name__ == "__main__":
+    main()
