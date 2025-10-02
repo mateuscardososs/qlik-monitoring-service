@@ -1,76 +1,216 @@
-import json, ssl, uuid
-from websocket import create_connection
-from .settings import settings
+from __future__ import annotations
 
-class QlikEngineClient:
-    def __init__(self):
-        vpx = (settings.QLIK_VIRTUAL_PROXY or "").strip("/")
-        base = f"wss://{settings.QLIK_HOST}"
-        path = f"/{vpx}/app/" if vpx else "/app/"
-        # você pode incluir o appId na URL para melhor roteamento
-        self.url = f"{base}{path}{settings.QLIK_APP_ID}"
-        self.ws = None
-        self._id = 0
+import os
+import zipfile
+import hashlib
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
+from zipfile import BadZipFile, ZipFile
 
-    def _next_id(self): 
-        self._id += 1; 
-        return self._id
+from sqlalchemy.orm import Session
 
-    def connect(self):
-        sslopt = {
-            "cert_reqs": ssl.CERT_REQUIRED,
-            "ca_certs": settings.QLIK_CERT_ROOT,
-            "certfile": settings.QLIK_CERT_CLIENT,
-            "keyfile": settings.QLIK_CERT_KEY,
+from .repo import Repo
+
+logger = logging.getLogger(__name__)
+
+METADATA_CANDIDATES = ("LoadModel.json", "LoadScript.txt", "DocumentMetadata.xml")
+CHUNK_SIZE = 65_536
+SNIPPET_LIMIT = 256_000
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Represents the processing outcome for a single QVF file."""
+
+    panel_id: int
+    panel_name: str
+    file_name: str
+    sha256: str
+    previous_snapshot: Optional[Dict[str, Any]]
+    current_snapshot: Dict[str, Any]
+    diff: Dict[str, list[Dict[str, Any]]]
+    first_run: bool
+    skip_notification: bool
+
+
+def calculate_sha256(path: Path) -> str:
+    """Return the SHA256 digest for a filesystem path."""
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(CHUNK_SIZE), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        logger.error("Failed to read file for hashing: %s", exc, extra={"file_path": str(path)})
+        raise
+    return digest.hexdigest()
+
+
+def _read_text(handle) -> str:
+    data = handle.read(SNIPPET_LIMIT)
+    return data.decode("utf-8", errors="ignore")
+
+
+def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
+    """
+    Generate a snapshot describing the contents of a QVF.
+
+    - Se for ZIP: lista manifest interno + snippets de metadados.
+    - Se NÃO for ZIP: cria um snapshot 'opaco' com metadados do arquivo,
+      representando-o como um único item lógico para permitir diffs e notificações.
+    """
+    captured_at = datetime.now(timezone.utc).isoformat()
+
+    # ---- Fallback opaco para QVF não-ZIP ----
+    if not zipfile.is_zipfile(path):
+        st = os.stat(path)
+        pseudo_item = {
+            "filename": "__QVF_FILE__",  # identificador lógico do arquivo como um todo
+            "file_size": st.st_size,
+            "compressed_size": st.st_size,
+            # usa 8 primeiros chars do SHA como 'crc' sintético para habilitar detecção de mudança
+            "crc": calculate_sha256(path)[:8],
+            "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
         }
-        headers = [("X-Qlik-User", settings.QLIK_XQLIK_USER)]
-        self.ws = create_connection(self.url, sslopt=sslopt, header=[f"{k}: {v}" for k,v in headers])
-        # OnConnected deve chegar aqui
-        return self.ws
-
-    def send(self, method: str, handle: int, params: list | dict | None = None):
-        payload = {
-            "jsonrpc": "2.0",
-            "id": self._next_id(),
-            "handle": handle,
-            "method": method,
-            "params": params or []
+        return {
+            "manifest": [pseudo_item],
+            "metadata_snippets": {},
+            "file_count": 1,
+            "captured_from": str(path),
+            "captured_at": captured_at,
         }
-        self.ws.send(json.dumps(payload))
-        raw = self.ws.recv()
-        return json.loads(raw)
 
-    def open_doc(self):
-        # se a URL já inclui o appId, ainda assim chame OpenDoc pra contexto de App
-        res = self.send("OpenDoc", -1, [settings.QLIK_APP_ID])
-        handle = res["result"]["qReturn"]["qHandle"]
-        return handle
+    # ---- Caminho ZIP (QVF testável como zip) ----
+    manifest: list[Dict[str, Any]] = []
+    metadata_snippets: Dict[str, str] = {}
+    try:
+        with ZipFile(path) as archive:
+            for info in archive.infolist():
+                modified = datetime(*info.date_time, tzinfo=timezone.utc).isoformat()
+                manifest.append(
+                    {
+                        "filename": info.filename,
+                        "file_size": info.file_size,
+                        "compressed_size": info.compress_size,
+                        "crc": f"{info.CRC:08x}",
+                        "modified_at": modified,
+                    }
+                )
+            namelist = set(archive.namelist())
+            for candidate in METADATA_CANDIDATES:
+                if candidate in namelist:
+                    with archive.open(candidate) as handle:
+                        metadata_snippets[candidate] = _read_text(handle)
+    except BadZipFile:
+        # por segurança: se falhar aqui, volta ao modo opaco
+        logger.warning("Arquivo QVF invalido ou corrompido", extra={"file_path": str(path)})
+        st = os.stat(path)
+        pseudo_item = {
+            "filename": "__QVF_FILE__",
+            "file_size": st.st_size,
+            "compressed_size": st.st_size,
+            "crc": calculate_sha256(path)[:8],
+            "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+        }
+        return {
+            "manifest": [pseudo_item],
+            "metadata_snippets": {},
+            "file_count": 1,
+            "captured_from": str(path),
+            "captured_at": captured_at,
+        }
+    except OSError as exc:
+        logger.error("Erro de I/O ao ler QVF: %s", exc, extra={"file_path": str(path)})
+        raise
 
-    def get_object_handle(self, app_handle: int, object_id: str):
-        res = self.send("GetObject", app_handle, [object_id])
-        return res["result"]["qReturn"]["qHandle"]
+    return {
+        "manifest": manifest,
+        "metadata_snippets": metadata_snippets,
+        "file_count": len(manifest),
+        "captured_from": str(path),
+        "captured_at": captured_at,
+    }
 
-    def get_layout(self, obj_handle: int):
-        res = self.send("GetLayout", obj_handle, [])
-        return res["result"]["qLayout"]
 
-    def read_kpi_value(self, object_id: str | None = None):
-        if not self.ws:
-            self.connect()
-        app_h = self.open_doc()
-        obj_h = self.get_object_handle(app_h, object_id or settings.QLIK_OBJECT_ID)
-        layout = self.get_layout(obj_h)
-        # KPI geralmente expõe em qHyperCube / qGrandTotalRow[0]
-        cube = layout.get("qHyperCube") or {}
-        gt = (cube.get("qGrandTotalRow") or [])
-        if gt and "qNum" in gt[0]:
-            val = gt[0]["qNum"]
-        else:
-            # fallback: primeiro datapage/cell
-            pages = (cube.get("qDataPages") or [])
-            val = None
-            if pages:
-                cells = pages[0]["qMatrix"][0][0]
-                val = cells.get("qNum", cells.get("qText"))
-        title = layout.get("qMeta", {}).get("title") or layout.get("title", "KPI")
-        return title, val
+def compute_diff(previous: Optional[Dict[str, Any]], current: Dict[str, Any]) -> Dict[str, list[Dict[str, Any]]]:
+    """Compare two snapshots and return added/removed/changed manifest entries."""
+    prev_manifest = previous.get("manifest", []) if previous and not previous.get("error") else []
+    curr_manifest = current.get("manifest", [])
+
+    prev_index = {item["filename"]: item for item in prev_manifest}
+    curr_index = {item["filename"]: item for item in curr_manifest}
+
+    added = [curr_index[name] for name in curr_index.keys() - prev_index.keys()]
+    removed = [prev_index[name] for name in prev_index.keys() - curr_index.keys()]
+
+    changed: list[Dict[str, Any]] = []
+    for name in curr_index.keys() & prev_index.keys():
+        before = prev_index[name]
+        after = curr_index[name]
+        if before.get("crc") != after.get("crc") or before.get("file_size") != after.get("file_size"):
+            changed.append({"filename": name, "before": before, "after": after})
+
+    return {"added": added, "removed": removed, "changed": changed}
+
+
+def check_one_qvf(
+    file_path: str,
+    session_factory: Callable[[], Session] | None = None,
+) -> Optional[CheckResult]:
+    """Process a single QVF file, persisting state and returning diff info when it changed."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(file_path)
+
+    session = session_factory() if session_factory else None
+    repo = Repo(session) if session else Repo()
+
+    try:
+        file_name = path.name
+        panel_name = path.stem
+        current_hash = calculate_sha256(path)
+
+        panel = repo.get_or_create_panel(file_name=file_name, panel_name=panel_name)
+        previous_hash = repo.get_panel_hash(panel.id)
+        if previous_hash == current_hash:
+            repo.session.commit()
+            return None
+
+        previous_snapshot = repo.get_panel_snapshot(panel.id)
+        current_snapshot = extract_qvf_snapshot(path)
+        diff = compute_diff(previous_snapshot, current_snapshot)
+
+        repo.upsert_panel_hash(panel.id, current_hash)
+        repo.upsert_panel_snapshot(panel.id, current_snapshot)
+
+        try:
+            repo.session.commit()
+        except Exception:
+            repo.session.rollback()
+            raise
+
+        # Agora não há mais 'error' para QVF não-ZIP; só pulamos notificação se realmente não houve diff
+        skip_notification = not any(diff.values())
+
+        return CheckResult(
+            panel_id=panel.id,
+            panel_name=panel.name,
+            file_name=file_name,
+            sha256=current_hash,
+            previous_snapshot=previous_snapshot,
+            current_snapshot=current_snapshot,
+            diff=diff,
+            first_run=previous_hash is None,
+            skip_notification=skip_notification,
+        )
+    finally:
+        repo.close()
+        if session:
+            session.close()
+
+
+
+            

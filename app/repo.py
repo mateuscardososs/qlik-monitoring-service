@@ -1,31 +1,121 @@
-from sqlalchemy.orm import Session
+from __future__ import annotations
+
+from typing import Dict, List
+
 from sqlalchemy import select
-from . import models, schemas
+from sqlalchemy.orm import Session
 
-def create_user(db: Session, data: schemas.UserCreate) -> models.User:
-    user = models.User(phone_e164=data.phone_e164, name=data.name, role=data.role)
-    db.add(user); db.commit(); db.refresh(user); return user
+from .database import (
+    Panel,
+    PanelHash,
+    PanelSnapshot,
+    Phone,
+    PhonePanelPermission,
+    get_session,
+)
+from .settings import PermissionLevel
 
-def create_dashboard(db: Session, data: schemas.DashboardCreate) -> models.Dashboard:
-    dash = models.Dashboard(name=data.name, qlik_app_id=data.qlik_app_id, objects=data.objects, filters=data.filters)
-    db.add(dash); db.commit(); db.refresh(dash); return dash
 
-def create_subscription(db: Session, data: schemas.SubscriptionCreate) -> models.Subscription:
-    sub = models.Subscription(**data.model_dump())
-    db.add(sub); db.commit(); db.refresh(sub); return sub
+class Repo:
+    """Repository wrapper exposing higher level persistence helpers."""
 
-def get_dashboard_by_name(db: Session, name: str) -> models.Dashboard | None:
-    return db.execute(select(models.Dashboard).where(models.Dashboard.name==name)).scalar_one_or_none()
+    def __init__(self, session: Session | None = None) -> None:
+        self.session = session or get_session()
+        self._owns_session = session is None
 
-def get_admins(db: Session) -> list[models.User]:
-    return list(db.execute(select(models.User).where(models.User.role=="ADMIN")).scalars())
+    def __enter__(self) -> "Repo":
+        return self
 
-def get_subscribers_for_dashboard(db: Session, dash_id: int) -> list[models.User]:
-    q = (select(models.User)
-         .join(models.Subscription, models.Subscription.user_id==models.User.id)
-            .where(models.Subscription.dashboard_id==dash_id))
-    return list(db.execute(q).scalars())
+    def __exit__(self, exc_type, exc, tb) -> None:  # pragma: no cover - context manager plumbing
+        self.close()
 
-def log_send(db: Session, user_id: int | None, dash_id: int | None, status: str, provider_id: str | None, payload: dict | None):
-    log = models.SendLog(user_id=user_id, dashboard_id=dash_id, status=status, provider_msg_id=provider_id, payload=payload)
-    db.add(log); db.commit()
+    # Panels -----------------------------------------------------------------
+    def get_or_create_panel(self, file_name: str, panel_name: str) -> Panel:
+        stmt = select(Panel).where(Panel.file_name == file_name)
+        panel = self.session.scalars(stmt).first()
+        if panel:
+            if panel.name != panel_name:
+                panel.name = panel_name
+            return panel
+        panel = Panel(file_name=file_name, name=panel_name)
+        self.session.add(panel)
+        self.session.flush()
+        return panel
+
+    # Hashes -----------------------------------------------------------------
+    def get_panel_hash(self, panel_id: int) -> str | None:
+        stmt = select(PanelHash.sha256).where(PanelHash.panel_id == panel_id)
+        return self.session.scalars(stmt).first()
+
+    def upsert_panel_hash(self, panel_id: int, sha256: str) -> None:
+        stmt = select(PanelHash).where(PanelHash.panel_id == panel_id)
+        record = self.session.scalars(stmt).first()
+        if record:
+            record.sha256 = sha256
+            return
+        self.session.add(PanelHash(panel_id=panel_id, sha256=sha256))
+
+    # Snapshots ---------------------------------------------------------------
+    def get_panel_snapshot(self, panel_id: int) -> Dict | None:
+        stmt = select(PanelSnapshot.data).where(PanelSnapshot.panel_id == panel_id)
+        return self.session.scalars(stmt).first()
+
+    def upsert_panel_snapshot(self, panel_id: int, data: Dict) -> None:
+        stmt = select(PanelSnapshot).where(PanelSnapshot.panel_id == panel_id)
+        record = self.session.scalars(stmt).first()
+        if record:
+            record.data = data
+            return
+        self.session.add(PanelSnapshot(panel_id=panel_id, data=data))
+
+    # Phones & permissions ----------------------------------------------------
+    def get_or_create_phone(self, phone_e164: str) -> Phone:
+        stmt = select(Phone).where(Phone.phone_e164 == phone_e164)
+        phone = self.session.scalars(stmt).first()
+        if phone:
+            return phone
+        phone = Phone(phone_e164=phone_e164)
+        self.session.add(phone)
+        self.session.flush()
+        return phone
+
+    def set_phone_permission(self, phone: Phone, panel: Panel, level: PermissionLevel) -> None:
+        stmt = select(PhonePanelPermission).where(
+            PhonePanelPermission.phone_id == phone.id,
+            PhonePanelPermission.panel_id == panel.id,
+        )
+        permission = self.session.scalars(stmt).first()
+        if permission:
+            permission.permission_level = level.value
+            return
+        self.session.add(
+            PhonePanelPermission(
+                phone_id=phone.id,
+                panel_id=panel.id,
+                permission_level=level.value,
+            )
+        )
+
+    def get_authorized_phones(self, panel_id: int, min_level: PermissionLevel) -> List[Dict[str, str]]:
+        stmt = (
+            select(Phone.phone_e164, PhonePanelPermission.permission_level)
+            .join(PhonePanelPermission, Phone.id == PhonePanelPermission.phone_id)
+            .where(PhonePanelPermission.panel_id == panel_id)
+        )
+        authorized: List[Dict[str, str]] = []
+        for phone_e164, level_value in self.session.execute(stmt):
+            level = PermissionLevel.from_string(level_value, default=PermissionLevel.NIVEL3)
+            if level.allows(min_level):
+                authorized.append({
+                    "phone_e164": phone_e164,
+                    "permission_level": level.value,
+                })
+        authorized.sort(
+            key=lambda item: PermissionLevel.from_string(item["permission_level"]).weight,
+            reverse=True,
+        )
+        return authorized
+
+    def close(self) -> None:
+        if self._owns_session:
+            self.session.close()

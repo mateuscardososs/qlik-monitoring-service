@@ -1,76 +1,236 @@
-from fastapi import FastAPI, Depends, HTTPException
-from sqlalchemy.orm import Session
-from .database import Base, engine, get_db
-from . import models, schemas, repo
-from .qlik_client import QlikEngineClient
-from .templates import kpi_update_message
-from .whatsapp import send_text
+from __future__ import annotations
 
-app = FastAPI(title="Qlik → WhatsApp Notifier")
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List
 
-# cria tabelas automaticamente no dev
-@app.on_event("startup")
-def on_startup():
-    Base.metadata.create_all(bind=engine)
+import requests
+from sqlalchemy.orm import Session, sessionmaker
 
-@app.get("/health")
-def health(): return {"ok": True}
+from .database import Base, create_engine_from_url, create_session_factory
+from .qlik_client import CheckResult, check_one_qvf
+from .repo import Repo
+from .settings import PermissionLevel, Settings, load_settings
 
-# ---- CRUD mínimo ----
-@app.post("/users")
-def create_user(payload: schemas.UserCreate, db: Session = Depends(get_db)):
-    return repo.create_user(db, payload)
+OK_LEVEL = logging.INFO + 5
 
-@app.post("/dashboards")
-def create_dashboard(payload: schemas.DashboardCreate, db: Session = Depends(get_db)):
-    return repo.create_dashboard(db, payload)
 
-@app.post("/subscriptions")
-def create_subscription(payload: schemas.SubscriptionCreate, db: Session = Depends(get_db)):
-    # valida FK existentes
-    if not db.get(models.User, payload.user_id):
-        raise HTTPException(400, "user_id inválido")
-    if not db.get(models.Dashboard, payload.dashboard_id):
-        raise HTTPException(400, "dashboard_id inválido")
-    return repo.create_subscription(db, payload)
+class ExtraAwareFormatter(logging.Formatter):
+    """Formatter that injects default values for optional log extras."""
 
-# ---- disparo de envio por dashboard ----
-@app.post("/send/{dashboard_name}")
-async def send_dashboard(dashboard_name: str, db: Session = Depends(get_db)):
-    dash = repo.get_dashboard_by_name(db, dashboard_name)
-    if not dash:
-        raise HTTPException(404, "Dashboard não encontrado")
+    def format(self, record: logging.LogRecord) -> str:
+        if not hasattr(record, "panel_id"):
+            record.panel_id = "-"
+        if not hasattr(record, "file_name"):
+            record.file_name = "-"
+        return super().format(record)
 
-    # 1) Ler KPI do Qlik (pego o primeiro objeto da lista como exemplo)
-    obj = (dash.objects or [{}])[0]
-    object_id = obj.get("id")
-    q = QlikEngineClient()
-    kpi_nome, kpi_valor = q.read_kpi_value(object_id)
-    body = kpi_update_message(dash.name, kpi_nome, kpi_valor)
 
-    # 2) Destinatários: ADMINs (sempre) + inscritos (Subscription)
-    admins = repo.get_admins(db)
-    subs = repo.get_subscribers_for_dashboard(db, dash.id)
-    recipients = {}
-    for u in admins + subs:
-        recipients[u.phone_e164] = u  # dedup
+def configure_logging() -> None:
+    """Configure structured logging for the service with contextual fields."""
 
-    if not recipients:
-        raise HTTPException(403, "Nenhum destinatário autorizado/inscrito")
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        ExtraAwareFormatter(
+            "%(asctime)s %(levelname)s %(name)s panel_id=%(panel_id)s file=%(file_name)s %(message)s"
+        )
+    )
 
-    # 3) Enviar e logar
-    results = []
-    for phone, user in recipients.items():
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.handlers.clear()
+    root.addHandler(handler)
+
+    logging.addLevelName(OK_LEVEL, "OK")
+
+
+logger = logging.getLogger(__name__)
+
+
+def _log_ok(message: str, *args, **kwargs) -> None:
+    if logger.isEnabledFor(OK_LEVEL):
+        logger.log(OK_LEVEL, message, *args, **kwargs)
+
+
+def _list_qvf_files(directory: Path) -> List[Path]:
+    files = sorted(directory.glob("*.qvf"))
+    return files
+
+
+def _get_authorized(
+    session_factory: sessionmaker[Session],
+    panel_id: int,
+    min_level: PermissionLevel,
+) -> List[Dict[str, str]]:
+    session = session_factory()
+    try:
+        repo = Repo(session)
+        return repo.get_authorized_phones(panel_id, min_level)
+    finally:
+        session.close()
+
+
+def _log_diff_details(result: CheckResult) -> None:
+    diff = result.diff
+    context = {"panel_id": result.panel_id, "file_name": result.file_name}
+
+    added = diff.get("added", [])
+    removed = diff.get("removed", [])
+    changed = diff.get("changed", [])
+
+    if not added and not removed and not changed:
+        logger.info("Diff vazio para o painel", extra=context)
+        return
+
+    for entry in added:
+        logger.info(
+            "Arquivo adicionado: %s (size=%s crc=%s)",
+            entry.get("filename"),
+            entry.get("file_size"),
+            entry.get("crc"),
+            extra=context,
+        )
+    for entry in removed:
+        logger.info(
+            "Arquivo removido: %s (size=%s crc=%s)",
+            entry.get("filename"),
+            entry.get("file_size"),
+            entry.get("crc"),
+            extra=context,
+        )
+    for entry in changed:
+        before = entry.get("before", {})
+        after = entry.get("after", {})
+        logger.info(
+            "Arquivo alterado: %s (size %s -> %s, crc %s -> %s)",
+            entry.get("filename"),
+            before.get("file_size"),
+            after.get("file_size"),
+            before.get("crc"),
+            after.get("crc"),
+            extra=context,
+        )
+
+
+def _build_payload(result: CheckResult, authorized: Iterable[Dict[str, str]]) -> Dict[str, Any]:
+    return {
+        "panel": {
+            "id": result.panel_id,
+            "name": result.panel_name,
+            "file_name": result.file_name,
+        },
+        "triggered_at": datetime.now(timezone.utc).isoformat(),
+        "sha256": result.sha256,
+        "previous_snapshot": result.previous_snapshot,
+        "current_snapshot": result.current_snapshot,
+        "diff": result.diff,
+        "authorized_phones": list(authorized),
+        "instrucoes": "Gerar texto breve e executivo com mudanças (de → para) e percentuais.",
+    }
+
+
+def notify_webhook(settings: Settings, payload: Dict[str, Any], context: Dict[str, Any]) -> None:
+    headers = {"Content-Type": "application/json"}
+    if settings.gemini_api_key:
+        headers["Authorization"] = f"Bearer {settings.gemini_api_key}"
+
+    try:
+        response = requests.post(
+            settings.gemini_webhook_url,
+            json=payload,
+            headers=headers,
+            timeout=settings.http_timeout,
+        )
+        response.raise_for_status()
+        _log_ok("Webhook disparado com sucesso / status=%s", response.status_code, extra=context)
+    except requests.RequestException as exc:
+        logger.error("Falha ao chamar webhook: %s", exc, extra=context)
+
+
+def _process_result(
+    result: CheckResult,
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+) -> None:
+    context = {"panel_id": result.panel_id, "file_name": result.file_name}
+
+    if result.first_run:
+        logger.info("Primeira captura registrada para o painel", extra=context)
+        return
+
+    if result.skip_notification:
+        if result.current_snapshot.get("error") == "invalid_qvf":
+            logger.warning("Snapshot invalido detectado; notificacao ignorada", extra=context)
+        else:
+            logger.info("Sem diferencas relevantes para notificar", extra=context)
+        return
+
+    _log_diff_details(result)
+
+    authorized = _get_authorized(session_factory, result.panel_id, settings.default_min_permission)
+    if not authorized:
+        logger.warning(
+            "Painel sem destinatarios autorizados (>= %s)",
+            settings.default_min_permission.value,
+            extra=context,
+        )
+        return
+
+    if not settings.gemini_webhook_url:
+        logger.warning("Webhook Gemini nao configurado; envio pulado", extra=context)
+        return
+
+    payload = _build_payload(result, authorized)
+    notify_webhook(settings, payload, context)
+
+
+def run_all() -> None:
+    configure_logging()
+    settings = load_settings()
+
+    engine = create_engine_from_url(settings.database_url)
+    Base.metadata.create_all(engine)
+    session_factory = create_session_factory(engine)
+
+    qvf_dir = settings.qvf_dir_path
+    try:
+        qvf_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.error(
+            "Nao foi possivel garantir diretorio de QVF: %s",
+            exc,
+            extra={"panel_id": "-", "file_name": str(qvf_dir)},
+        )
+        return
+
+    files = _list_qvf_files(qvf_dir)
+    if not files:
+        logger.info("Nenhum arquivo QVF encontrado", extra={"panel_id": "-", "file_name": str(qvf_dir)})
+        return
+
+    for path in files:
+        context = {"panel_id": "-", "file_name": path.name}
+        logger.info("Processando arquivo", extra=context)
         try:
-            res = await send_text(phone, body)
-            msg_id = (res.get("messages") or [{}])[0].get("id")
-            repo.log_send(db, user_id=user.id, dash_id=dash.id, status="SENT", provider_id=msg_id, payload=res)
-            results.append({"phone": phone, "status": "SENT", "id": msg_id})
-        except Exception as e:
-            repo.log_send(db, user_id=user.id, dash_id=dash.id, status="ERROR", provider_id=None, payload={"error": str(e)})
-            results.append({"phone": phone, "status": "ERROR", "error": str(e)})
+            result = check_one_qvf(str(path), session_factory=session_factory)
+        except FileNotFoundError:
+            logger.warning("Arquivo nao encontrado", extra=context)
+            continue
+        except Exception as exc:
+            logger.error("Falha ao processar arquivo: %s", exc, extra=context)
+            continue
 
-    # 4) Snapshot simples do KPI (opcional)
-    snap = models.Snapshot(dashboard_id=dash.id, metric=kpi_nome, value=(kpi_valor if isinstance(kpi_valor, (int, float)) else None))
-    db.add(snap); db.commit()
-    return {"dashboard": dash.name, "kpi": {"name": kpi_nome, "value": kpi_valor}, "sent": results}
+        if result is None:
+            logger.info("Nenhuma alteracao detectada", extra=context)
+            continue
+
+        _process_result(result, settings, session_factory)
+
+
+def main() -> None:
+    run_all()
+
+
+if __name__ == "__main__":
+    main()

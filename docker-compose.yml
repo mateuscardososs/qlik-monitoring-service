@@ -1,0 +1,45 @@
+# docker-compose.yml
+version: "3.9"
+
+services:
+  waha:
+    image: devlikeapro/whatsapp-http-api:latest
+    container_name: waha
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      WAHA_HTTP_API_TOKEN: ${WAHA_API_TOKEN}
+      WAHA_DEFAULT_INSTANCE: ${WAHA_INSTANCE_ID}
+    volumes:
+      - waha-data:/app/data
+
+  webhook:
+    build:
+      context: .
+      dockerfile: Dockerfile.webhook
+    env_file:
+      - .env
+    depends_on:
+      - waha
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+  scanner:
+    build:
+      context: .
+      dockerfile: Dockerfile.scanner
+    env_file:
+      - .env
+    depends_on:
+      - webhook
+    volumes:
+      - ./data:/app/data
+      - ./qvf:/app/qvf
+    restart: unless-stopped
+
+volumes:
+  waha-data:

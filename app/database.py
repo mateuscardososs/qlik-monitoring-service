@@ -1,14 +1,163 @@
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
-from .settings import settings
+from __future__ import annotations
 
-engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True)
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
-Base = declarative_base()
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint, create_engine, func
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
+
+from .settings import load_settings
+
+
+class Base(DeclarativeBase):
+    """Declarative base for ORM models."""
+
+
+class Panel(Base):
+    """Represents a monitored Qlik panel backed by a .qvf file."""
+
+    __tablename__ = "panels"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    hash: Mapped["PanelHash"] = relationship(
+        back_populates="panel",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
+    snapshot: Mapped["PanelSnapshot"] = relationship(
+        back_populates="panel",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
+    permissions = relationship(
+        "PhonePanelPermission",
+        back_populates="panel",
+        cascade="all, delete-orphan",
+    )
+
+
+class PanelHash(Base):
+    """Stores the latest known SHA256 hash for a panel file."""
+
+    __tablename__ = "panel_hashes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id"), unique=True, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    panel: Mapped[Panel] = relationship(back_populates="hash")
+
+
+class PanelSnapshot(Base):
+    """Persists the latest JSON snapshot for diff calculations."""
+
+    __tablename__ = "panel_snapshots"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id"), unique=True, nullable=False)
+    data: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    panel: Mapped[Panel] = relationship(back_populates="snapshot")
+
+
+class Phone(Base):
+    """Registered phone numbers in E.164 format."""
+
+    __tablename__ = "phones"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone_e164: Mapped[str] = mapped_column(String(20), nullable=False, unique=True, index=True)
+
+    permissions = relationship(
+        "PhonePanelPermission",
+        back_populates="phone",
+        cascade="all, delete-orphan",
+    )
+
+
+class PhonePanelPermission(Base):
+    """Permission level granted to a phone for a given panel."""
+
+    __tablename__ = "phone_panel_permissions"
+    __table_args__ = (UniqueConstraint("phone_id", "panel_id", name="uq_phone_panel"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone_id: Mapped[int] = mapped_column(ForeignKey("phones.id"), nullable=False)
+    panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id"), nullable=False)
+    permission_level: Mapped[str] = mapped_column(String(16), nullable=False)
+
+    phone: Mapped[Phone] = relationship(back_populates="permissions")
+    panel: Mapped[Panel] = relationship(back_populates="permissions")
+
+
+_settings = load_settings()
+
+
+def _ensure_sqlite_directory(database_url: str) -> None:
+    if not database_url.startswith("sqlite"):
+        return
+    if ":///" not in database_url:
+        return
+    raw_path = database_url.split("sqlite:///", 1)[-1]
+    if not raw_path:
+        return
+    db_path = Path(raw_path)
+    if not db_path.is_absolute():
+        db_path = Path.cwd() / db_path
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def create_engine_from_url(database_url: str) -> Engine:
+    _ensure_sqlite_directory(database_url)
+    connect_args: dict[str, Any] = {}
+    if database_url.startswith("sqlite"):
+        connect_args["check_same_thread"] = False
+    return create_engine(
+        database_url,
+        future=True,
+        connect_args=connect_args,
+        pool_pre_ping=True,
+    )
+
+
+def create_session_factory(engine: Engine) -> sessionmaker[Session]:
+    return sessionmaker(bind=engine, expire_on_commit=False, future=True)
+
+
+def init_db(engine: Engine | None = None) -> None:
+    target_engine = engine or get_engine()
+    Base.metadata.create_all(bind=target_engine)
+
+
+def get_engine() -> Engine:
+    return engine
+
+
+def get_session() -> Session:
+    return SessionLocal()
+
+
+engine: Engine = create_engine_from_url(_settings.database_url)
+SessionLocal = create_session_factory(engine)
