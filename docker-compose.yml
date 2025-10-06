@@ -1,45 +1,43 @@
-# docker-compose.yml
 version: "3.9"
 
 services:
-  waha:
-    image: devlikeapro/whatsapp-http-api:latest
-    container_name: waha
-    restart: unless-stopped
-    ports:
-      - "3000:3000"
-    environment:
-      WAHA_HTTP_API_TOKEN: ${WAHA_API_TOKEN}
-      WAHA_DEFAULT_INSTANCE: ${WAHA_INSTANCE_ID}
-    volumes:
-      - waha-data:/app/data
-
   webhook:
     build:
       context: .
       dockerfile: Dockerfile.webhook
+    container_name: webhook
     env_file:
       - .env
-    depends_on:
-      - waha
+    # Exponha o FastAPI na 8000 (ajuste o Dockerfile para uvicorn --port 8000)
     ports:
-      - "8001:8001"
+      - "8000:8000"
+    healthcheck:
+      # Requer 'wget' (ou 'curl') na imagem. Se não tiver, instale no Dockerfile.
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     volumes:
-      - ./data:/app/data
+      # SQLite persistente dentro do container em /data (compatível com DATABASE_URL=sqlite:////data/app.db)
+      - sqlite_data:/data
+      # Mapear sua pasta de QVF do host para /app/dados (compatível com QVF_DIR=/app/dados)
+      - ./qvf:/app/dados:ro
     restart: unless-stopped
 
   scanner:
     build:
       context: .
       dockerfile: Dockerfile.scanner
+    container_name: scanner
     env_file:
       - .env
     depends_on:
-      - webhook
+      webhook:
+        condition: service_healthy
     volumes:
-      - ./data:/app/data
-      - ./qvf:/app/qvf
+      - sqlite_data:/data
+      - ./qvf:/app/dados:ro
     restart: unless-stopped
 
 volumes:
-  waha-data:
+  sqlite_data:

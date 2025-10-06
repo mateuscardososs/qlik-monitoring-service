@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
@@ -27,9 +28,20 @@ class ExtraAwareFormatter(logging.Formatter):
         return super().format(record)
 
 
-def configure_logging() -> None:
-    """Configure structured logging for the service with contextual fields."""
+def _to_log_level(name: str) -> int:
+    mapping = {
+        "CRITICAL": logging.CRITICAL,
+        "ERROR": logging.ERROR,
+        "WARNING": logging.WARNING,
+        "INFO": logging.INFO,
+        "DEBUG": logging.DEBUG,
+        "TRACE": 5,
+    }
+    return mapping.get(name.upper(), logging.INFO)
 
+
+def configure_logging(level_name: str = "INFO") -> None:
+    """Configure structured logging for the service with contextual fields."""
     handler = logging.StreamHandler()
     handler.setFormatter(
         ExtraAwareFormatter(
@@ -38,7 +50,7 @@ def configure_logging() -> None:
     )
 
     root = logging.getLogger()
-    root.setLevel(logging.INFO)
+    root.setLevel(_to_log_level(level_name))
     root.handlers.clear()
     root.addHandler(handler)
 
@@ -54,8 +66,7 @@ def _log_ok(message: str, *args, **kwargs) -> None:
 
 
 def _list_qvf_files(directory: Path) -> List[Path]:
-    files = sorted(directory.glob("*.qvf"))
-    return files
+    return sorted(directory.glob("*.qvf"))
 
 
 def _get_authorized(
@@ -75,9 +86,9 @@ def _log_diff_details(result: CheckResult) -> None:
     diff = result.diff
     context = {"panel_id": result.panel_id, "file_name": result.file_name}
 
-    added = diff.get("added", [])
-    removed = diff.get("removed", [])
-    changed = diff.get("changed", [])
+    added = diff.get("added", []) or []
+    removed = diff.get("removed", []) or []
+    changed = diff.get("changed", []) or []
 
     if not added and not removed and not changed:
         logger.info("Diff vazio para o painel", extra=context)
@@ -100,8 +111,8 @@ def _log_diff_details(result: CheckResult) -> None:
             extra=context,
         )
     for entry in changed:
-        before = entry.get("before", {})
-        after = entry.get("after", {})
+        before = entry.get("before", {}) or {}
+        after = entry.get("after", {}) or {}
         logger.info(
             "Arquivo alterado: %s (size %s -> %s, crc %s -> %s)",
             entry.get("filename"),
@@ -114,13 +125,16 @@ def _log_diff_details(result: CheckResult) -> None:
 
 
 def _build_payload(result: CheckResult, authorized: Iterable[Dict[str, str]]) -> Dict[str, Any]:
+    """Monta payload compatível com o webhook (Cloud API)."""
     return {
         "panel": {
             "id": result.panel_id,
             "name": result.panel_name,
             "file_name": result.file_name,
+            "hash": result.sha256,  # ajuda o webhook a exibir hash curto
         },
         "triggered_at": datetime.now(timezone.utc).isoformat(),
+        "hash": result.sha256,  # também no topo para compat
         "sha256": result.sha256,
         "previous_snapshot": result.previous_snapshot,
         "current_snapshot": result.current_snapshot,
@@ -131,21 +145,34 @@ def _build_payload(result: CheckResult, authorized: Iterable[Dict[str, str]]) ->
 
 
 def notify_webhook(settings: Settings, payload: Dict[str, Any], context: Dict[str, Any]) -> None:
+    """POST no webhook com retry/backoff para falhas transitórias."""
     headers = {"Content-Type": "application/json"}
-    if settings.gemini_api_key:
-        headers["Authorization"] = f"Bearer {settings.gemini_api_key}"
+    # Se quiser autenticar o webhook, use header Authorization/Bearer; hoje não é necessário.
 
-    try:
-        response = requests.post(
-            settings.gemini_webhook_url,
-            json=payload,
-            headers=headers,
-            timeout=settings.http_timeout,
-        )
-        response.raise_for_status()
-        _log_ok("Webhook disparado com sucesso / status=%s", response.status_code, extra=context)
-    except requests.RequestException as exc:
-        logger.error("Falha ao chamar webhook: %s", exc, extra=context)
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                settings.gemini_webhook_url,
+                json=payload,
+                headers=headers,
+                timeout=settings.http_timeout,
+            )
+            # Se for 5xx, tenta novamente
+            if 500 <= response.status_code < 600:
+                raise requests.HTTPError(f"HTTP {response.status_code}: {response.text}")
+            response.raise_for_status()
+            _log_ok("Webhook disparado com sucesso / status=%s", response.status_code, extra=context)
+            return
+        except requests.RequestException as exc:
+            last_exc = exc
+            wait = 2 * (attempt + 1)  # 2s, 4s
+            logger.warning("Falha ao chamar webhook (tentativa %s/3): %s; retry em %ss",
+                           attempt + 1, exc, wait, extra=context)
+            time.sleep(wait)
+
+    # se chegou aqui, todas tentativas falharam
+    logger.error("Falha ao chamar webhook apos retries: %s", last_exc, extra=context)
 
 
 def _process_result(
@@ -160,7 +187,7 @@ def _process_result(
         return
 
     if result.skip_notification:
-        if result.current_snapshot.get("error") == "invalid_qvf":
+        if (result.current_snapshot or {}).get("error") == "invalid_qvf":
             logger.warning("Snapshot invalido detectado; notificacao ignorada", extra=context)
         else:
             logger.info("Sem diferencas relevantes para notificar", extra=context)
@@ -186,8 +213,8 @@ def _process_result(
 
 
 def run_all() -> None:
-    configure_logging()
     settings = load_settings()
+    configure_logging(level_name=getattr(settings, "log_level", "INFO"))
 
     engine = create_engine_from_url(settings.database_url)
     Base.metadata.create_all(engine)
