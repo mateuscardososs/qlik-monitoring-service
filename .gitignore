@@ -2,3 +2,12 @@
 /data/
 __pycache__/
 *.pyc
+.pytest_cache/
+.mypy_cache/
+.vscode/
+app.db
+*.db
+*.sqlite
+*.qvf
+coverage.xml
+htmlcov/

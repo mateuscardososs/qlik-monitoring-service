@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import platform
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
+from pydantic import AnyUrl, Field, SettingsConfigDict, field_validator
+from pydantic_settings import BaseSettings
 
 
 class PermissionLevel(str, Enum):
@@ -53,54 +55,140 @@ class PermissionLevel(str, Enum):
 
 
 class WhatsAppProvider(str, Enum):
-    CLOUD = "CLOUD"   # WhatsApp Cloud API (oficial)
-    WAHA = "WAHA"     # WhatsApp HTTP API (self-hosted)
+    """Represents the supported WhatsApp providers."""
+
+    CLOUD = "CLOUD"  # WhatsApp Cloud API (oficial)
+    WAHA = "WAHA"  # WhatsApp HTTP API (self-hosted)
 
     @classmethod
-    def from_string(cls, v: Optional[str], default: "WhatsAppProvider" = CLOUD) -> "WhatsAppProvider":
-        if not v:
+    def from_string(cls, candidate: Optional[str], default: "WhatsAppProvider" = CLOUD) -> "WhatsAppProvider":
+        if not candidate:
             return default
-        v = v.strip().upper()
-        return cls.WAHA if v == "WAHA" else cls.CLOUD
+        candidate = candidate.strip().upper()
+        return cls.WAHA if candidate == "WAHA" else cls.CLOUD
 
 
-@dataclass(frozen=True)
-class Settings:
-    """Application settings resolved from the environment."""
+load_dotenv(encoding="utf-8")
 
-    # Base (igual ao seu)
-    database_url: str
-    qvf_dir: Path
-    gemini_webhook_url: str
-    gemini_api_key: Optional[str]
-    default_min_permission: PermissionLevel
-    http_timeout: float
 
-    # Observabilidade/ambiente
-    tz: str
-    log_level: str
+class Settings(BaseSettings):
+    """Application settings resolved from environment variables."""
 
-    # WhatsApp (switch de provedor)
-    whatsapp_provider: WhatsAppProvider
-    destination_phone: Optional[str]
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
 
-    # Cloud API (oficial)
-    meta_api_base: str
-    meta_api_version: str
-    meta_permanent_token: Optional[str]
-    meta_phone_number_id: Optional[str]
-    whatsapp_template_name: str
-    whatsapp_template_lang: str
+    database_url: str = Field(default="sqlite:///./app.db", alias="DATABASE_URL")
+    qvf_dir: str = Field(default=r"\\serra14\Qlik_shared\Apps", alias="QVF_DIR")
+    webhook_url: Optional[AnyUrl] = Field(default=None, alias="WEBHOOK_URL")
+    scanner_token: str = Field(default="", alias="SCANNER_TOKEN")
+    watch_mode: str = Field(default="polling", alias="WATCH_MODE")
+    log_format: str = Field(default="json", alias="LOG_FORMAT")
 
-    # WAHA (compatibilidade caso precise)
-    waha_api_base: str
-    waha_session: str
-    waha_api_key: Optional[str]
+    gemini_api_key: Optional[str] = Field(default=None, alias="GEMINI_API_KEY")
+    gemini_model: str = Field(default="gemini-1.5-flash", alias="GEMINI_MODEL")
+    default_min_permission: PermissionLevel = Field(default=PermissionLevel.NIVEL3, alias="DEFAULT_MIN_PERMISSION")
+    http_timeout: float = Field(default=45.0, alias="HTTP_TIMEOUT")
+    tz: str = Field(default="America/Recife", alias="TZ")
+    log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+
+    whatsapp_provider: WhatsAppProvider = Field(default=WhatsAppProvider.CLOUD, alias="WHATSAPP_PROVIDER")
+    destination_phone: Optional[str] = Field(default=None, alias="DESTINATION_PHONE")
+
+    meta_api_base: str = Field(default="https://graph.facebook.com", alias="META_API_BASE")
+    meta_api_version: str = Field(default="v21.0", alias="META_API_VERSION")
+    meta_permanent_token: Optional[str] = Field(default=None, alias="META_PERMANENT_TOKEN")
+    meta_phone_number_id: Optional[str] = Field(default=None, alias="META_PHONE_NUMBER_ID")
+    whatsapp_template_name: str = Field(default="qvf_update", alias="WHATSAPP_TEMPLATE_NAME")
+    whatsapp_template_lang: str = Field(default="pt_BR", alias="WHATSAPP_TEMPLATE_LANG")
+
+    waha_api_base: str = Field(default="http://waha:3000", alias="WAHA_API_BASE")
+    waha_session: str = Field(default="my_session", alias="WAHA_SESSION")
+    waha_api_key: Optional[str] = Field(default=None, alias="WAHA_API_KEY")
+
+    @field_validator("scanner_token", mode="before")
+    @classmethod
+    def _validate_token(cls, value: Optional[str]) -> str:
+        candidate = (value or "").strip()
+        if not candidate:
+            raise ValueError("SCANNER_TOKEN must be configured.")
+        return candidate
+
+    @field_validator("watch_mode", mode="before")
+    @classmethod
+    def _normalize_watch_mode(cls, value: Optional[str]) -> str:
+        candidate = (value or "polling").strip().lower()
+        if candidate not in {"polling", "watchdog"}:
+            raise ValueError("WATCH_MODE must be either 'polling' or 'watchdog'.")
+        return candidate
+
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def _normalize_log_format(cls, value: Optional[str]) -> str:
+        candidate = (value or "json").strip().lower()
+        if candidate not in {"json", "plain"}:
+            raise ValueError("LOG_FORMAT must be either 'json' or 'plain'.")
+        return candidate
+
+    @field_validator("gemini_api_key", "destination_phone", "meta_permanent_token", "meta_phone_number_id", "waha_api_key", mode="before")
+    @classmethod
+    def _strip_optional(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("default_min_permission", mode="before")
+    @classmethod
+    def _ensure_permission(cls, value: Optional[str]) -> PermissionLevel:
+        return PermissionLevel.from_string(value, default=PermissionLevel.NIVEL3)
+
+    @field_validator("whatsapp_provider", mode="before")
+    @classmethod
+    def _ensure_provider(cls, value: Optional[str]) -> WhatsAppProvider:
+        return WhatsAppProvider.from_string(value, default=WhatsAppProvider.CLOUD)
+
+    @field_validator("http_timeout", mode="before")
+    @classmethod
+    def _ensure_timeout(cls, value: Optional[float]) -> float:
+        try:
+            candidate = float(value) if value is not None else 45.0
+        except (TypeError, ValueError):
+            candidate = 45.0
+        return max(candidate, 1.0)
+
+    def resolve_qvf_dir(self) -> Path:
+        """Return the resolved directory where QVF files reside."""
+        raw = (self.qvf_dir or "").strip()
+        if not raw:
+            raise ValueError("QVF_DIR must be configured.")
+
+        system = platform.system().lower()
+        if raw.startswith("\\\\") and system != "windows":
+            raise ValueError(
+                "QVF_DIR points to a UNC path but the host is not Windows. "
+                "Mount the share (e.g. /mnt/qvf) and set QVF_DIR to that mount point."
+            )
+
+        if system == "windows":
+            normalized = raw.replace("/", "\\")
+            return Path(normalized)
+
+        normalized = raw.replace("\\", "/")
+        return Path(normalized)
 
     @property
     def qvf_dir_path(self) -> Path:
-        """Return the resolved directory where QVF files reside."""
-        return self.qvf_dir
+        """Backward compatible helper returning the resolved QVF directory."""
+        return self.resolve_qvf_dir()
+
+    @property
+    def gemini_webhook_url(self) -> str:
+        """Backward compatibility with older name used in the codebase."""
+        return str(self.webhook_url or "")
 
     @property
     def is_cloud(self) -> bool:
@@ -111,81 +199,11 @@ class Settings:
         return self.whatsapp_provider == WhatsAppProvider.WAHA
 
 
-def _resolve_qvf_dir(value: Optional[str]) -> Path:
-    if value:
-        return Path(value).expanduser()
-    # padrão: ./app/scripts/dados (mesmo comportamento que você tinha)
-    return Path(__file__).resolve().parent / "dados"
-
-
-def _resolve_timeout(value: Optional[str]) -> float:
-    try:
-        candidate = float(value) if value is not None else 45.0
-    except ValueError:
-        candidate = 45.0
-    return max(candidate, 1.0)
-
-
-def _getenv_strip(name: str, default: Optional[str] = None) -> Optional[str]:
-    v = os.getenv(name, default)
-    return v.strip() if isinstance(v, str) else v
-
-
 @lru_cache(maxsize=1)
 def load_settings() -> Settings:
-    """Load settings from environment variables with sensible defaults."""
-    load_dotenv()
-
-    # --- Base (iguais/compatíveis com o seu) ---
-    database_url = _getenv_strip("DATABASE_URL", "sqlite:///./app.db")
-    qvf_dir = _resolve_qvf_dir(_getenv_strip("QVF_DIR")).resolve()
-    gemini_webhook_url = _getenv_strip("GEMINI_WEBHOOK_URL", "")
-    gemini_api_key = _getenv_strip("GEMINI_API_KEY")
-    default_level = PermissionLevel.from_string(
-        _getenv_strip("DEFAULT_MIN_PERMISSION"),
-        default=PermissionLevel.NIVEL3,
-    )
-    http_timeout = _resolve_timeout(_getenv_strip("HTTP_TIMEOUT"))
-
-    # --- Ambiente/observabilidade ---
-    tz = _getenv_strip("TZ", "America/Recife")
-    log_level = _getenv_strip("LOG_LEVEL", "INFO")
-
-    # --- Provedor WhatsApp ---
-    whatsapp_provider = WhatsAppProvider.from_string(_getenv_strip("WHATSAPP_PROVIDER"), default=WhatsAppProvider.CLOUD)
-    destination_phone = _getenv_strip("DESTINATION_PHONE")
-
-    # --- Cloud API oficial ---
-    meta_api_base = _getenv_strip("META_API_BASE", "https://graph.facebook.com")
-    meta_api_version = _getenv_strip("META_API_VERSION", "v21.0")
-    meta_permanent_token = _getenv_strip("META_PERMANENT_TOKEN")
-    meta_phone_number_id = _getenv_strip("META_PHONE_NUMBER_ID")
-    whatsapp_template_name = _getenv_strip("WHATSAPP_TEMPLATE_NAME", "qvf_update")
-    whatsapp_template_lang = _getenv_strip("WHATSAPP_TEMPLATE_LANG", "pt_BR")
-
-    # --- WAHA (mantém compatibilidade para quem alternar por .env) ---
-    waha_api_base = _getenv_strip("WAHA_API_BASE", "http://waha:3000")
-    waha_session   = _getenv_strip("WAHA_SESSION", "my_session")
-    waha_api_key   = _getenv_strip("WAHA_API_KEY", "")
-
-    return Settings(
-        database_url=database_url,
-        qvf_dir=qvf_dir,
-        gemini_webhook_url=gemini_webhook_url,
-        gemini_api_key=gemini_api_key if gemini_api_key else None,
-        default_min_permission=default_level,
-        http_timeout=http_timeout,
-        tz=tz,
-        log_level=log_level,
-        whatsapp_provider=whatsapp_provider,
-        destination_phone=destination_phone,
-        meta_api_base=meta_api_base,
-        meta_api_version=meta_api_version,
-        meta_permanent_token=meta_permanent_token,
-        meta_phone_number_id=meta_phone_number_id,
-        whatsapp_template_name=whatsapp_template_name,
-        whatsapp_template_lang=whatsapp_template_lang,
-        waha_api_base=waha_api_base,
-        waha_session=waha_session,
-        waha_api_key=waha_api_key if waha_api_key else None,
-    )
+    """Load settings (cached) and ensure the QVF directory exists."""
+    settings = Settings()  # type: ignore[call-arg]
+    qvf_dir = settings.resolve_qvf_dir()
+    qvf_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("TZ", settings.tz)
+    return settings

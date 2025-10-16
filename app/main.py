@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import json
 import logging
-import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
-import requests
-from sqlalchemy.orm import Session, sessionmaker
+import httpx
+from sqlalchemy.orm import Session
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-from .database import Base, create_engine_from_url, create_session_factory
+from .database import create_all, get_session, init_engine
 from .qlik_client import CheckResult, check_one_qvf
 from .repo import Repo
 from .settings import PermissionLevel, Settings, load_settings
@@ -17,8 +18,80 @@ from .settings import PermissionLevel, Settings, load_settings
 OK_LEVEL = logging.INFO + 5
 
 
-class ExtraAwareFormatter(logging.Formatter):
-    """Formatter that injects default values for optional log extras."""
+class MaskSecretsFilter(logging.Filter):
+    """Filter that redacts sensitive values from log records."""
+
+    def __init__(self, secrets: Iterable[str]) -> None:
+        super().__init__()
+        self.secrets = [secret for secret in secrets if secret]
+
+    def _mask(self, value: str) -> str:
+        masked = value
+        for secret in self.secrets:
+            masked = masked.replace(secret, "***")
+        return masked
+
+    def filter(self, record: logging.LogRecord) -> bool:  # pragma: no cover - defensive logging filter
+        if not self.secrets:
+            return True
+        if isinstance(record.msg, str):
+            record.msg = self._mask(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._mask(arg) if isinstance(arg, str) else arg for arg in record.args)
+        for key, value in list(record.__dict__.items()):
+            if isinstance(value, str):
+                record.__dict__[key] = self._mask(value)
+        return True
+
+
+class JsonFormatter(logging.Formatter):
+    """JSON formatter used when LOG_FORMAT=json."""
+
+    def __init__(self, secrets: Iterable[str]) -> None:
+        super().__init__()
+        self.secrets = [secret for secret in secrets if secret]
+
+    def _mask(self, value: str) -> str:
+        masked = value
+        for secret in self.secrets:
+            masked = masked.replace(secret, "***")
+        return masked
+
+    def format(self, record: logging.LogRecord) -> str:
+        log_dict: Dict[str, Any] = {
+            "timestamp": self.formatTime(record, self.datefmt),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for field in ("panel_id", "file_name", "hash_prefix"):
+            value = getattr(record, field, None)
+            if value is not None:
+                log_dict[field] = value
+        if record.exc_info:
+            log_dict["exc_info"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            log_dict["stack_info"] = record.stack_info
+        for key, value in list(record.__dict__.items()):
+            if key.startswith("_"):
+                continue
+            if key in log_dict:
+                continue
+            if isinstance(value, (str, int, float, bool)):
+                log_dict[key] = value
+        log_dict = {
+            key: self._mask(str(value)) if isinstance(value, str) else value for key, value in log_dict.items()
+        }
+        return json.dumps(log_dict, ensure_ascii=False)
+
+
+class PlainFormatter(logging.Formatter):
+    """Plain text formatter retaining contextual fields."""
+
+    template = "%(asctime)s %(levelname)s %(name)s panel_id=%(panel_id)s file=%(file_name)s %(message)s"
+
+    def __init__(self) -> None:
+        super().__init__(self.template)
 
     def format(self, record: logging.LogRecord) -> str:
         if not hasattr(record, "panel_id"):
@@ -40,17 +113,20 @@ def _to_log_level(name: str) -> int:
     return mapping.get(name.upper(), logging.INFO)
 
 
-def configure_logging(level_name: str = "INFO") -> None:
+def configure_logging(settings: Settings) -> None:
     """Configure structured logging for the service with contextual fields."""
     handler = logging.StreamHandler()
-    handler.setFormatter(
-        ExtraAwareFormatter(
-            "%(asctime)s %(levelname)s %(name)s panel_id=%(panel_id)s file=%(file_name)s %(message)s"
-        )
-    )
+
+    if settings.log_format == "json":
+        formatter = JsonFormatter([settings.scanner_token])
+    else:
+        formatter = PlainFormatter()
+
+    handler.setFormatter(formatter)
+    handler.addFilter(MaskSecretsFilter([settings.scanner_token]))
 
     root = logging.getLogger()
-    root.setLevel(_to_log_level(level_name))
+    root.setLevel(_to_log_level(settings.log_level))
     root.handlers.clear()
     root.addHandler(handler)
 
@@ -60,7 +136,7 @@ def configure_logging(level_name: str = "INFO") -> None:
 logger = logging.getLogger(__name__)
 
 
-def _log_ok(message: str, *args, **kwargs) -> None:
+def _log_ok(message: str, *args: Any, **kwargs: Any) -> None:
     if logger.isEnabledFor(OK_LEVEL):
         logger.log(OK_LEVEL, message, *args, **kwargs)
 
@@ -70,7 +146,7 @@ def _list_qvf_files(directory: Path) -> List[Path]:
 
 
 def _get_authorized(
-    session_factory: sessionmaker[Session],
+    session_factory: Callable[[], Session],
     panel_id: int,
     min_level: PermissionLevel,
 ) -> List[Dict[str, str]]:
@@ -84,7 +160,7 @@ def _get_authorized(
 
 def _log_diff_details(result: CheckResult) -> None:
     diff = result.diff
-    context = {"panel_id": result.panel_id, "file_name": result.file_name}
+    context = {"panel_id": result.panel_id, "file_name": result.file_name, "hash_prefix": result.sha256[:7]}
 
     added = diff.get("added", []) or []
     removed = diff.get("removed", []) or []
@@ -125,16 +201,16 @@ def _log_diff_details(result: CheckResult) -> None:
 
 
 def _build_payload(result: CheckResult, authorized: Iterable[Dict[str, str]]) -> Dict[str, Any]:
-    """Monta payload compatível com o webhook (Cloud API)."""
+    """Montar payload compatível com o webhook seguro."""
     return {
         "panel": {
             "id": result.panel_id,
             "name": result.panel_name,
             "file_name": result.file_name,
-            "hash": result.sha256,  # ajuda o webhook a exibir hash curto
+            "hash": result.sha256,
         },
         "triggered_at": datetime.now(timezone.utc).isoformat(),
-        "hash": result.sha256,  # também no topo para compat
+        "hash": result.sha256,
         "sha256": result.sha256,
         "previous_snapshot": result.previous_snapshot,
         "current_snapshot": result.current_snapshot,
@@ -144,53 +220,65 @@ def _build_payload(result: CheckResult, authorized: Iterable[Dict[str, str]]) ->
     }
 
 
+def _http_timeout(settings: Settings) -> httpx.Timeout:
+    return httpx.Timeout(
+        timeout=settings.http_timeout,
+        connect=settings.http_timeout,
+        read=settings.http_timeout,
+        write=settings.http_timeout,
+    )
+
+
+@retry(
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=0.5, min=1, max=30),
+    retry=retry_if_exception_type((httpx.TransportError, httpx.HTTPStatusError)),
+)
+def _post_with_retry(url: str, token: str, payload: Dict[str, Any], timeout: httpx.Timeout) -> httpx.Response:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    with httpx.Client(timeout=timeout) as client:
+        response = client.post(url, json=payload, headers=headers)
+        response.raise_for_status()
+        return response
+
+
 def notify_webhook(settings: Settings, payload: Dict[str, Any], context: Dict[str, Any]) -> None:
     """POST no webhook com retry/backoff para falhas transitórias."""
-    headers = {"Content-Type": "application/json"}
-    # Se quiser autenticar o webhook, use header Authorization/Bearer; hoje não é necessário.
+    if not settings.webhook_url:
+        logger.warning("Webhook não configurado; envio ignorado", extra=context)
+        return
 
-    last_exc: Exception | None = None
-    for attempt in range(3):
-        try:
-            response = requests.post(
-                settings.gemini_webhook_url,
-                json=payload,
-                headers=headers,
-                timeout=settings.http_timeout,
-            )
-            # Se for 5xx, tenta novamente
-            if 500 <= response.status_code < 600:
-                raise requests.HTTPError(f"HTTP {response.status_code}: {response.text}")
-            response.raise_for_status()
-            _log_ok("Webhook disparado com sucesso / status=%s", response.status_code, extra=context)
-            return
-        except requests.RequestException as exc:
-            last_exc = exc
-            wait = 2 * (attempt + 1)  # 2s, 4s
-            logger.warning("Falha ao chamar webhook (tentativa %s/3): %s; retry em %ss",
-                           attempt + 1, exc, wait, extra=context)
-            time.sleep(wait)
+    try:
+        response = _post_with_retry(str(settings.webhook_url), settings.scanner_token, payload, _http_timeout(settings))
+    except httpx.HTTPStatusError as exc:
+        extra = dict(context)
+        extra["status_code"] = exc.response.status_code
+        extra["body"] = exc.response.text[:512]
+        logger.error("Webhook retornou erro HTTP", extra=extra)
+        return
+    except httpx.RequestError as exc:
+        logger.error("Falha ao chamar webhook: %s", exc, extra=context)
+        return
 
-    # se chegou aqui, todas tentativas falharam
-    logger.error("Falha ao chamar webhook apos retries: %s", last_exc, extra=context)
+    _log_ok("Webhook disparado com sucesso / status=%s", response.status_code, extra=context)
 
 
 def _process_result(
     result: CheckResult,
     settings: Settings,
-    session_factory: sessionmaker[Session],
+    session_factory: Callable[[], Session],
 ) -> None:
-    context = {"panel_id": result.panel_id, "file_name": result.file_name}
+    context = {"panel_id": result.panel_id, "file_name": result.file_name, "hash_prefix": result.sha256[:7]}
 
     if result.first_run:
         logger.info("Primeira captura registrada para o painel", extra=context)
         return
 
     if result.skip_notification:
-        if (result.current_snapshot or {}).get("error") == "invalid_qvf":
-            logger.warning("Snapshot invalido detectado; notificacao ignorada", extra=context)
-        else:
-            logger.info("Sem diferencas relevantes para notificar", extra=context)
+        logger.info("Sem diferenças relevantes para notificar", extra=context)
         return
 
     _log_diff_details(result)
@@ -198,43 +286,37 @@ def _process_result(
     authorized = _get_authorized(session_factory, result.panel_id, settings.default_min_permission)
     if not authorized:
         logger.warning(
-            "Painel sem destinatarios autorizados (>= %s)",
+            "Painel sem destinatários autorizados (>= %s)",
             settings.default_min_permission.value,
             extra=context,
         )
-        return
-
-    if not settings.gemini_webhook_url:
-        logger.warning("Webhook Gemini nao configurado; envio pulado", extra=context)
         return
 
     payload = _build_payload(result, authorized)
     notify_webhook(settings, payload, context)
 
 
-def run_all() -> None:
+def run_all(target_files: Optional[Iterable[Path]] = None) -> None:
     settings = load_settings()
-    configure_logging(level_name=getattr(settings, "log_level", "INFO"))
+    configure_logging(settings)
 
-    engine = create_engine_from_url(settings.database_url)
-    Base.metadata.create_all(engine)
-    session_factory = create_session_factory(engine)
+    init_engine(settings.database_url)
+    create_all()
 
-    qvf_dir = settings.qvf_dir_path
-    try:
-        qvf_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        logger.error(
-            "Nao foi possivel garantir diretorio de QVF: %s",
-            exc,
-            extra={"panel_id": "-", "file_name": str(qvf_dir)},
-        )
-        return
+    qvf_dir = settings.resolve_qvf_dir()
+    logger.info("Varredura iniciada", extra={"panel_id": "-", "file_name": str(qvf_dir)})
 
-    files = _list_qvf_files(qvf_dir)
+    files: List[Path]
+    if target_files:
+        files = [Path(f) for f in target_files]
+    else:
+        files = _list_qvf_files(qvf_dir)
+
     if not files:
         logger.info("Nenhum arquivo QVF encontrado", extra={"panel_id": "-", "file_name": str(qvf_dir)})
         return
+
+    session_factory: Callable[[], Session] = get_session
 
     for path in files:
         context = {"panel_id": "-", "file_name": path.name}
@@ -242,14 +324,14 @@ def run_all() -> None:
         try:
             result = check_one_qvf(str(path), session_factory=session_factory)
         except FileNotFoundError:
-            logger.warning("Arquivo nao encontrado", extra=context)
+            logger.warning("Arquivo não encontrado", extra=context)
             continue
-        except Exception as exc:
+        except Exception as exc:  # pragma: no cover - guard against unexpected parsing failures
             logger.error("Falha ao processar arquivo: %s", exc, extra=context)
             continue
 
         if result is None:
-            logger.info("Nenhuma alteracao detectada", extra=context)
+            logger.info("Nenhuma alteração detectada", extra=context)
             continue
 
         _process_result(result, settings, session_factory)

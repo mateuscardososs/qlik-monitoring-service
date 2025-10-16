@@ -1,102 +1,154 @@
-# Monitor QVF WhatsApp
+﻿# Monitor QVF WhatsApp
 
-Pipeline em Python 3.11+ que monitora arquivos `.qvf`, detecta mudanças por hash, extrai snapshots estruturados e envia payloads para um webhook responsável por acionar o Gemini e entregar mensagens no WhatsApp.
+Pipeline em Python 3.11+ que monitora arquivos `.qvf` do Qlik, calcula diffs estruturados e dispara resumos executivos via WhatsApp Cloud API (texto gerado pelo Gemini). O projeto é dividido em dois serviços:
+
+- **Scanner (`app/main.py`)** – observa o diretório de QVF, persiste hashes/snapshots em SQLite e chama o webhook sempre que detectar alterações relevantes.
+- **Webhook (`webhook_gemini_whatsapp.py`)** – valida o payload, gera o resumo com o Gemini (HTTP oficial) e envia a mensagem pela Cloud API.
 
 ## Requisitos
-- Python 3.11 ou superior
+- Python 3.11 ou 3.12
+- Pip + virtualenv
 - Dependências listadas em `requirements.txt`
 
-## Instalação
 ```bash
 python -m venv .venv
-.venv\Scripts\activate
+.venv/ Scripts/activate  # Windows
+# ou
+source .venv/bin/activate # Linux/macOS
 pip install -r requirements.txt
 ```
 
-## Configuração de ambiente
-Crie um arquivo `.env` na raiz com as variáveis abaixo (ajuste conforme necessário):
+## Configuração (.env)
+Crie um arquivo `.env` na raiz com UTF-8. Exemplo mínimo:
+
 ```
+# Banco e diretórios
 DATABASE_URL=sqlite:///./app.db
-QVF_DIR=./app/dados
-GEMINI_WEBHOOK_URL=http://127.0.0.1:8001/enviar
-GEMINI_API_KEY=SEU_TOKEN_GEMINI
+QVF_DIR=\\serra14\Qlik_shared\Apps
+WEBHOOK_URL=http://127.0.0.1:8001/enviar
+SCANNER_TOKEN=defina-um-token-seguro
+WATCH_MODE=polling        # ou watchdog, se watchdog estiver disponível
+LOG_FORMAT=json           # ou plain
+
+# Scanner
 DEFAULT_MIN_PERMISSION=nivel1
 HTTP_TIMEOUT=45
-```
 
-Para o webhook (`webhook_gemini_whatsapp.py`), reutilize o mesmo `.env` ou crie outro contendo:
-```
+# Gemini
 GEMINI_API_KEY=SEU_TOKEN_GEMINI
 GEMINI_MODEL=gemini-1.5-flash
-HTTP_TIMEOUT=45
 
-# Envio real via WhatsApp (opcional)
-WHATSAPP_TOKEN=EAAG...
-WHATSAPP_PHONE_NUMBER_ID=123456789012345
-WHATSAPP_API_BASE=https://graph.facebook.com/v19.0
+# WhatsApp Cloud API (opcional para envio real)
+META_API_BASE=https://graph.facebook.com
+META_API_VERSION=v21.0
+META_PERMANENT_TOKEN=SEU_TOKEN_META
+META_PHONE_NUMBER_ID=1234567890
+WHATSAPP_TEMPLATE_NAME=qvf_update
+WHATSAPP_TEMPLATE_LANG=pt_BR
+DESTINATION_PHONE=+5581999990012
 ```
 
-Hierarquia de permissão: `nivel3 < nivel2 < nivel1 < admin`. O filtro mínimo é definido por `DEFAULT_MIN_PERMISSION`.
+> **Importante:** `SCANNER_TOKEN` é obrigatório e deve ser compartilhado com o webhook. O scanner envia o payload usando `Authorization: Bearer <SCANNER_TOKEN>` e o webhook rejeita solicitações sem esse token.
 
-## Banco de dados e permissões
-```bash
-python -m app.scripts.init_db
-python -m app.scripts.manage_permissions --panel-file Vendas_Nacional.qvf --phone +5581999990012 --permission admin
-```
+## Montagem da pasta "Serra14"
+Os QVF ficam na pasta compartilhada `\\serra14\Qlik_shared\Apps`. Escolha uma das abordagens:
 
-Use `app.scripts.manage_permissions` para atualizar permissões por painel/telefone. O script `app.scripts.seed` populará exemplos usando os QVF existentes.
+1. **Host Windows (recomendado):**
+   1. Mapeie a share para uma letra (ex.: `Z:`).
+   2. Ajuste `.env`:
+      ```
+      QVF_DIR=Z:\
+      QVF_HOST_PATH=Z:\
+      ```
+   3. O `docker-compose.yml` usa `QVF_HOST_PATH` para montar a pasta em `/app/qvf` dentro dos containers.
 
-## Gerar QVF de teste
-```bash
-python -m app.scripts.make_test_qvf --name Vendas_Nacional.qvf
-python -m app.scripts.make_test_qvf --name Vendas_Nacional.qvf --update
-```
-O script gera um pacote `.qvf` sintético com metadados (`LoadScript.txt`, `LoadModel.json`, `DocumentMetadata.xml`) para facilitar os diffs.
+2. **Host Linux:**
+   1. Monte a share via CIFS:
+      ```bash
+      sudo mkdir -p /mnt/serra14
+      sudo mount -t cifs \\serra14\Qlik_shared\Apps /mnt/serra14 \
+        -o username=<usuario>,password=<senha>,rw,uid=$(id -u),gid=$(id -g)
+      ```
+   2. Ajuste `.env`:
+      ```
+      QVF_DIR=/mnt/serra14
+      QVF_HOST_PATH=/mnt/serra14
+      ```
 
-## Executar o monitor
+Em ambos os casos, o scanner tratará o diretório mapeado como fonte oficial dos `.qvf`.
+
+## Executando localmente
+
+### Scanner (varredura única)
 ```bash
 python -m app.main
 ```
-O serviço:
-- varre `QVF_DIR` por arquivos `.qvf`;
-- calcula SHA256 e compara com o histórico (idempotência garantida por hash);
-- armazena snapshot/diff em SQLite;
-- monta payload e envia ao webhook se houver destinatários com permissão ≥ `DEFAULT_MIN_PERMISSION`.
 
-Logs incluem `panel_id` e `file_name` em todas as mensagens relevantes. Erros de ZIP/I/O são tratados em modo degradado (warning) e não interrompem o restante dos painéis.
-
-### Execução contínua (opcional)
+### Scanner em modo contínuo
 ```bash
 python -m app.scripts.watch_qvf
 ```
-Observa o diretório de QVF e reexecuta o pipeline quando detectar alterações.
+- Usa `WATCH_MODE` para decidir entre polling (`time.sleep`) e watchdog (eventos em tempo real). Se `WATCH_MODE=watchdog` e o pacote `watchdog` estiver instalado, o scanner reage imediatamente às alterações.
 
-## Webhook Gemini + WhatsApp
-Execute em processo separado:
+### Webhook (FastAPI)
 ```bash
-python webhook_gemini_whatsapp.py
+uvicorn webhook_gemini_whatsapp:app --host 0.0.0.0 --port 8001
 ```
-O endpoint `POST /enviar`:
-- recebe o payload do monitor;
-- gera prompt estruturado (`build_prompt`) com foco em “de → para” e manifest;
-- chama o Gemini (REST oficial) e produz mensagem executiva (fallback automático se o Gemini falhar ou estiver sem chave);
-- envia via WhatsApp Cloud API quando credenciais estiverem configuradas (`WHATSAPP_TOKEN`/`WHATSAPP_PHONE_NUMBER_ID`).
+- O endpoint `POST /enviar` valida o token Bearer, monta o prompt, consulta o Gemini (via `httpx`) e tenta enviar o template WhatsApp (com retry/backoff via Tenacity). Caso falhe, usa fallback texto.
+- Logs seguem o formato definido em `LOG_FORMAT` (`json` por padrão) com masking automático de segredos.
 
-## QA manual sugerido
-1. Criar `.qvf` novo (`make_test_qvf`). Rodar `python -m app.main`: painel, hash e snapshot são salvos; nenhuma notificação é enviada na primeira execução.
-2. Rodar `python -m app.main` novamente sem alterações: log `Nenhuma alteracao detectada`, nenhum POST.
-3. Atualizar o arquivo (`make_test_qvf --update`) e rodar `python -m app.main`: diff registrado, payload enviado ao webhook, apenas números com permissão ≥ `DEFAULT_MIN_PERMISSION` recebem.
-4. Alterar `DEFAULT_MIN_PERMISSION=admin`, repetir passo anterior e observar que somente admins recebem.
-5. Corromper o `.qvf` (ex.: truncar o arquivo) e rodar o monitor: log WARNING sobre QVF inválido, sem crash.
-6. Simular erro de rede no webhook (derrubar serviço): monitor registra `Falha ao chamar webhook` e continua com os demais painéis.
+### Scripts auxiliares
+- `python -m app.scripts.init_db` – inicializa o schema (ou use Alembic, ver abaixo).
+- `python -m app.scripts.manage_permissions --panel-file Vendas.qvf --phone +5581999990012 --permission admin`
+- `python -m app.scripts.make_test_qvf --name Demo.qvf --update`
 
-## Agendamento
-- **Windows Task Scheduler:** crie tarefa chamando `python.exe -m app.main` com o ambiente preparado.
-- **cron (Linux/macOS):** adicione entrada no crontab apontando para o script dentro do virtualenv, ex.: `*/15 * * * * /caminho/app/.venv/bin/python -m app.main`.
+## Docker
+O `docker-compose.yml` monta automaticamente o caminho configurado em `QVF_HOST_PATH` dentro dos containers (tanto para scanner quanto para webhook) e compartilha um volume SQLite (`sqlite_data`).
 
-## Troubleshooting
-- Sem destinatários: verifique permissões com `app.scripts.manage_permissions` e o valor de `DEFAULT_MIN_PERMISSION`.
-- Webhook não recebe: confirme `GEMINI_WEBHOOK_URL`, disponibilidade do serviço e token (não logado nos arquivos).
-- QVF inválido: logs informarão `Snapshot invalido ...`; gere novo `.qvf` via script.
-- Timeout de rede: ajuste `HTTP_TIMEOUT` no `.env`.
-- Banco SQLite: o caminho em `DATABASE_URL` é criado automaticamente (diretórios pais). Use `sqlitebrowser` para inspeção se necessário.
+```bash
+export QVF_HOST_PATH=Z:\         # Windows (drive mapeado)
+# ou
+export QVF_HOST_PATH=/mnt/serra14 # Linux (share montada)
+
+docker-compose up --build
+```
+
+> Ajuste o `.env` para usar `QVF_DIR=/app/qvf` quando estiver rodando via Docker.
+
+## Migrações (Alembic)
+- Arquivos em `alembic/` com `env.py` apontando para `DATABASE_URL` do `.env`.
+- Migração inicial: `alembic/versions/0001_initial.py`.
+
+Comandos úteis:
+```bash
+alembic upgrade head
+alembic revision -m "descricao"  # gera nova migração
+```
+
+## Testes
+A suíte usa `pytest` com fixtures que configuram um SQLite temporário em disco.
+```bash
+pytest
+```
+Cobertura básica:
+- `compute_diff` (added/removed/changed)
+- `extract_qvf_snapshot` (ZIP e fallback não-ZIP)
+- `check_one_qvf` (primeira execução, sem alterações, com alterações)
+- `Repo.get_authorized_phones`
+
+## Observabilidade
+- `LOG_FORMAT=json` habilita logs estruturados com campos adicionais (`panel_id`, `file_name`, `hash_prefix`).
+- Segredos (`SCANNER_TOKEN`, tokens WhatsApp/Gemini) são mascarados antes de imprimir no log.
+- Níveis customizados mantidos (`OK` para entregas bem-sucedidas).
+
+## Fluxo resumido
+1. Scanner varre `QVF_DIR`, calcula SHA256; ignora primeira execução para notificação, mas persiste snapshots.
+2. Diferença real → payload com diffs + telefones autorizados filtrados (`PermissionLevel`).
+3. Notificação enviada ao webhook com Bearer token.
+4. Webhook gera resumo (Gemini) e tenta template WhatsApp (fallback texto); resposta JSON inclui entregas, falhas e mensagem de preview.
+
+---
+Dúvidas comuns:
+- **Share inacessível:** verifique credenciais/montagem antes de iniciar o scanner.
+- **Webhook 401:** confirme que `SCANNER_TOKEN` coincide no scanner e no webhook.
+- **Sem destinatários:** use `app.scripts.manage_permissions` para garantir permissões mínimas de acordo com `DEFAULT_MIN_PERMISSION`.

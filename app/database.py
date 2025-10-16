@@ -8,8 +8,6 @@ from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint, cre
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
-from .settings import load_settings
-
 
 class Base(DeclarativeBase):
     """Declarative base for ORM models."""
@@ -112,7 +110,8 @@ class PhonePanelPermission(Base):
     panel: Mapped[Panel] = relationship(back_populates="permissions")
 
 
-_settings = load_settings()
+_engine: Engine | None = None
+_SessionLocal: sessionmaker[Session] | None = None
 
 
 def _ensure_sqlite_directory(database_url: str) -> None:
@@ -129,35 +128,49 @@ def _ensure_sqlite_directory(database_url: str) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
 
-def create_engine_from_url(database_url: str) -> Engine:
+def init_engine(database_url: str, *, echo: bool = False) -> Engine:
+    """Initialise the SQLAlchemy engine and session factory once."""
+    global _engine, _SessionLocal
+    if _engine is not None:
+        return _engine
+
     _ensure_sqlite_directory(database_url)
+
     connect_args: dict[str, Any] = {}
     if database_url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
-    return create_engine(
+
+    _engine = create_engine(
         database_url,
         future=True,
         connect_args=connect_args,
         pool_pre_ping=True,
+        echo=echo,
     )
-
-
-def create_session_factory(engine: Engine) -> sessionmaker[Session]:
-    return sessionmaker(bind=engine, expire_on_commit=False, future=True)
-
-
-def init_db(engine: Engine | None = None) -> None:
-    target_engine = engine or get_engine()
-    Base.metadata.create_all(bind=target_engine)
+    _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False, future=True, autoflush=False)
+    return _engine
 
 
 def get_engine() -> Engine:
-    return engine
+    if _engine is None:
+        raise RuntimeError("Database engine not initialised. Call init_engine first.")
+    return _engine
 
 
 def get_session() -> Session:
-    return SessionLocal()
+    if _SessionLocal is None:
+        raise RuntimeError("Session factory not initialised. Call init_engine first.")
+    return _SessionLocal()
 
 
-engine: Engine = create_engine_from_url(_settings.database_url)
-SessionLocal = create_session_factory(engine)
+def create_all() -> None:
+    """Create database tables for all models."""
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
+
+
+def init_db(database_url: str, *, echo: bool = False) -> Engine:
+    """Convenience helper used by scripts to initialise database + metadata."""
+    engine = init_engine(database_url, echo=echo)
+    create_all()
+    return engine

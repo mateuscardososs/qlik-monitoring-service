@@ -1,5 +1,11 @@
 version: "3.9"
 
+x-qvf-volume: &qvf-volume
+  type: bind
+  source: ${QVF_HOST_PATH:-./qvf}
+  target: /app/qvf
+  read_only: true
+
 services:
   webhook:
     build:
@@ -8,20 +14,16 @@ services:
     container_name: webhook
     env_file:
       - .env
-    # Exponha o FastAPI na 8000 (ajuste o Dockerfile para uvicorn --port 8000)
     ports:
       - "8000:8000"
     healthcheck:
-      # Requer 'wget' (ou 'curl') na imagem. Se não tiver, instale no Dockerfile.
       test: ["CMD-SHELL", "wget -qO- http://localhost:8000/health || exit 1"]
       interval: 10s
       timeout: 3s
       retries: 5
     volumes:
-      # SQLite persistente dentro do container em /data (compatível com DATABASE_URL=sqlite:////data/app.db)
       - sqlite_data:/data
-      # Mapear sua pasta de QVF do host para /app/dados (compatível com QVF_DIR=/app/dados)
-      - ./qvf:/app/dados:ro
+      - *qvf-volume
     restart: unless-stopped
 
   scanner:
@@ -36,7 +38,7 @@ services:
         condition: service_healthy
     volumes:
       - sqlite_data:/data
-      - ./qvf:/app/dados:ro
+      - *qvf-volume
     restart: unless-stopped
 
 volumes:

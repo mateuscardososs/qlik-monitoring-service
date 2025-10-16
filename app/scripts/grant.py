@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.database import Base, create_engine_from_url, create_session_factory
+from app.database import create_all, get_session, init_engine
 from app.repo import Repo
 from app.settings import PermissionLevel, load_settings
 
@@ -11,9 +11,9 @@ FILE_NAME = "Dashboard.qvf"
 
 def main() -> None:
     settings = load_settings()
-    engine = create_engine_from_url(settings.database_url)
-    Base.metadata.create_all(engine)
-    session = create_session_factory(engine)()
+    init_engine(settings.database_url)
+    create_all()
+    session = get_session()
     repo = Repo(session)
     try:
         panel = repo.get_or_create_panel(file_name=FILE_NAME, panel_name=FILE_NAME.rsplit(".", 1)[0])

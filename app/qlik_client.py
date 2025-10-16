@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import os
-import zipfile
 import hashlib
 import logging
+import os
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,7 +44,7 @@ def calculate_sha256(path: Path) -> str:
             for chunk in iter(lambda: stream.read(CHUNK_SIZE), b""):
                 digest.update(chunk)
     except OSError as exc:
-        logger.error("Failed to read file for hashing: %s", exc, extra={"file_path": str(path)})
+        logger.error("Falha ao ler arquivo para hashing: %s", exc, extra={"file_path": str(path)})
         raise
     return digest.hexdigest()
 
@@ -58,8 +58,8 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
     """
     Generate a snapshot describing the contents of a QVF.
 
-    - Se for ZIP: lista manifest interno + snippets de metadados.
-    - Se NÃO for ZIP: cria um snapshot 'opaco' com metadados do arquivo,
+    - Se for ZIP: lista o manifest interno e extrai snippets de metadados.
+    - Se não for ZIP: cria um snapshot opaco com metadados do arquivo,
       representando-o como um único item lógico para permitir diffs e notificações.
     """
     captured_at = datetime.now(timezone.utc).isoformat()
@@ -71,7 +71,7 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
             "filename": "__QVF_FILE__",  # identificador lógico do arquivo como um todo
             "file_size": st.st_size,
             "compressed_size": st.st_size,
-            # usa 8 primeiros chars do SHA como 'crc' sintético para habilitar detecção de mudança
+            # usa os 8 primeiros caracteres do SHA como 'crc' sintético para detectar mudança
             "crc": calculate_sha256(path)[:8],
             "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
         }
@@ -83,7 +83,7 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
             "captured_at": captured_at,
         }
 
-    # ---- Caminho ZIP (QVF testável como zip) ----
+    # ---- Caminho ZIP (QVF tratável como zip) ----
     manifest: list[Dict[str, Any]] = []
     metadata_snippets: Dict[str, str] = {}
     try:
@@ -106,7 +106,7 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
                         metadata_snippets[candidate] = _read_text(handle)
     except BadZipFile:
         # por segurança: se falhar aqui, volta ao modo opaco
-        logger.warning("Arquivo QVF invalido ou corrompido", extra={"file_path": str(path)})
+        logger.warning("Arquivo QVF inválido ou corrompido", extra={"file_path": str(path)})
         st = os.stat(path)
         pseudo_item = {
             "filename": "__QVF_FILE__",
@@ -192,7 +192,7 @@ def check_one_qvf(
             repo.session.rollback()
             raise
 
-        # Agora não há mais 'error' para QVF não-ZIP; só pulamos notificação se realmente não houve diff
+        # Não há mais 'error' para QVF não-ZIP; só pulamos notificação se realmente não houve diff
         skip_notification = not any(diff.values())
 
         return CheckResult(
@@ -210,7 +210,3 @@ def check_one_qvf(
         repo.close()
         if session:
             session.close()
-
-
-
-            

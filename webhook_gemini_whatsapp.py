@@ -1,264 +1,377 @@
 from __future__ import annotations
 
+import json
 import logging
-import os
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
-import requests
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-load_dotenv()
+from app.settings import load_settings
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+settings = load_settings()
+
+
+class MaskSecretsFilter(logging.Filter):
+    """Filter that redacts sensitive values from log records."""
+
+    def __init__(self, secrets: List[str]) -> None:
+        super().__init__()
+        self.secrets = [secret for secret in secrets if secret]
+
+    def _mask(self, value: str) -> str:
+        masked = value
+        for secret in self.secrets:
+            masked = masked.replace(secret, "***")
+        return masked
+
+    def filter(self, record: logging.LogRecord) -> bool:  # pragma: no cover - defensive logging
+        if not self.secrets:
+            return True
+        if isinstance(record.msg, str):
+            record.msg = self._mask(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._mask(arg) if isinstance(arg, str) else arg for arg in record.args)
+        for key, value in list(record.__dict__.items()):
+            if isinstance(value, str):
+                record.__dict__[key] = self._mask(value)
+        return True
+
+
+class JsonFormatter(logging.Formatter):
+    """JSON logging formatter."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: Dict[str, Any] = {
+            "timestamp": self.formatTime(record, self.datefmt),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for field in ("panel", "status_code", "phone"):
+            value = getattr(record, field, None)
+            if value is not None:
+                payload[field] = value
+        if record.exc_info:
+            payload["exc_info"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False)
+
+
+def _to_log_level(name: str) -> int:
+    mapping = {
+        "CRITICAL": logging.CRITICAL,
+        "ERROR": logging.ERROR,
+        "WARNING": logging.WARNING,
+        "INFO": logging.INFO,
+        "DEBUG": logging.DEBUG,
+        "TRACE": 5,
+    }
+    return mapping.get(name.upper(), logging.INFO)
+
+
+def configure_logging() -> None:
+    handler = logging.StreamHandler()
+    if settings.log_format == "json":
+        formatter = JsonFormatter()
+    else:
+        formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    handler.setFormatter(formatter)
+
+    secrets = [
+        settings.scanner_token,
+        settings.meta_permanent_token or "",
+        settings.meta_phone_number_id or "",
+        settings.gemini_api_key or "",
+    ]
+    handler.addFilter(MaskSecretsFilter(secrets))
+
+    root = logging.getLogger()
+    root.setLevel(_to_log_level(settings.log_level))
+    root.handlers.clear()
+    root.addHandler(handler)
+
+
+configure_logging()
 logger = logging.getLogger("webhook")
 
 
-def _resolve_timeout(raw: str | None) -> float:
-    try:
-        value = float(raw) if raw is not None else 45.0
-    except ValueError:
-        value = 45.0
-    return max(value, 1.0)
+class PanelInfo(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: int
+    name: Optional[str] = None
+    file_name: str
+    hash: str
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.file_name
 
 
-# -------- Gemini --------
-GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
-REQUEST_TIMEOUT = _resolve_timeout(os.getenv("HTTP_TIMEOUT"))
+class PhoneInfo(BaseModel):
+    model_config = ConfigDict(extra="ignore")
 
-# -------- Cloud API (aceita nomes novos e antigos) --------
-META_API_BASE = os.getenv("META_API_BASE", os.getenv("WHATSAPP_API_BASE", "https://graph.facebook.com")).rstrip("/")
-META_API_VERSION = os.getenv("META_API_VERSION", "v21.0").strip()
-META_PERMANENT_TOKEN = (os.getenv("META_PERMANENT_TOKEN") or os.getenv("WHATSAPP_TOKEN") or "").strip()
-META_PHONE_NUMBER_ID = (os.getenv("META_PHONE_NUMBER_ID") or os.getenv("WHATSAPP_PHONE_NUMBER_ID") or "").strip()
+    phone_e164: str
+    permission_level: Optional[str] = None
 
-WHATSAPP_TEMPLATE_NAME = os.getenv("WHATSAPP_TEMPLATE_NAME", "qvf_update").strip()
-WHATSAPP_TEMPLATE_LANG = os.getenv("WHATSAPP_TEMPLATE_LANG", "pt_BR").strip()
-DESTINATION_PHONE = (os.getenv("DESTINATION_PHONE") or "").strip()
 
-if not GEMINI_API_KEY:
-    logger.warning("GEMINI_API_KEY nao configurada; mensagens utilizarão fallback padrao.")
+class WebhookPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    panel: PanelInfo
+    triggered_at: str
+    hash: str
+    sha256: str
+    previous_snapshot: Dict[str, Any] | None = None
+    current_snapshot: Dict[str, Any] | None = None
+    diff: Dict[str, Any] = Field(default_factory=dict)
+    authorized_phones: List[PhoneInfo] = Field(default_factory=list)
+    instrucoes: Optional[str] = None
+
 
 app = FastAPI(title="Webhook Gemini + WhatsApp (Cloud API)")
 
 
-# ===================== Helpers de Diff & Prompt =====================
+def verify_token(authorization: str = Header(default="")) -> None:
+    expected = f"Bearer {settings.scanner_token}"
+    if authorization != expected:
+        raise HTTPException(status_code=401, detail="Invalid token")
 
-def summarize_diff(diff: Dict[str, object]) -> List[str]:
-    """Converte a estrutura de diff em bullets humanas."""
+
+def summarize_diff(diff: Dict[str, Any]) -> List[str]:
     lines: List[str] = []
-    for entry in (diff.get("changed") or []):
+    for entry in diff.get("changed", []) or []:
         name = entry.get("filename")
         before = entry.get("before", {}) or {}
         after = entry.get("after", {}) or {}
         if not name:
             continue
         lines.append(
-            f"{name}: size {before.get('file_size')} → {after.get('file_size')} | CRC {before.get('crc')} → {after.get('crc')}"
+            f"{name}: size {before.get('file_size')} -> {after.get('file_size')} | CRC {before.get('crc')} -> {after.get('crc')}"
         )
-    for entry in (diff.get("added") or []):
+    for entry in diff.get("added", []) or []:
         name = entry.get("filename")
         if name:
             lines.append(f"{name}: novo artefato interno")
-    for entry in (diff.get("removed") or []):
+    for entry in diff.get("removed", []) or []:
         name = entry.get("filename")
         if name:
             lines.append(f"{name}: removido do pacote")
     return lines
 
 
-def build_prompt(panel: Dict[str, object], diff: Dict[str, object], extra: Optional[str] = None) -> str:
-    panel_name = panel.get("name") or panel.get("file_name") or "Painel"
+def build_prompt(panel: PanelInfo, diff: Dict[str, Any], extra: Optional[str] = None) -> str:
+    panel_name = panel.display_name
     change_lines = summarize_diff(diff)
     if not change_lines:
         change_lines = ["Atualizações de artefatos internos do painel (manifest)."]
     formatted = "\n".join(f"- {line}" for line in change_lines)
-
     prompt = f"""
-Você é um assistente de dados. Escreva um resumo executivo, curto (2–4 linhas), sobre as mudanças detectadas no painel "{panel_name}".
+Você é um assistente de dados. Escreva um resumo executivo, curto (2-4 linhas), sobre as mudanças detectadas no painel "{panel_name}".
 
 Regras:
 - Linguagem clara e objetiva.
-- Quando houver valores numéricos: "de → para" + percentual.
+- Quando houver valores numéricos: "de -> para" + percentual.
 - Se forem mudanças de arquivos internos (manifest), descreva quais componentes mudaram (ex.: métricas, script de carga, metadados).
 
 Mudanças:
 {formatted}
 """.strip()
-
     if extra:
         prompt += f"\n\nInstruções adicionais:\n{extra}"
     return prompt
 
 
-# ===================== Gemini =====================
+def _http_timeout() -> httpx.Timeout:
+    return httpx.Timeout(
+        timeout=settings.http_timeout,
+        connect=settings.http_timeout,
+        read=settings.http_timeout,
+        write=settings.http_timeout,
+    )
+
 
 def call_gemini(prompt: str) -> str:
-    if not GEMINI_API_KEY:
+    if not settings.gemini_api_key:
         raise RuntimeError("GEMINI_API_KEY não configurada")
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
+    )
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.3, "topK": 40, "topP": 0.95, "maxOutputTokens": 256},
     }
-    r = requests.post(url, json=body, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
-    data = r.json()
+    with httpx.Client(timeout=_http_timeout()) as client:
+        response = client.post(url, json=body)
+        response.raise_for_status()
+        data = response.json()
     try:
         return data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    except (KeyError, IndexError, TypeError):
-        raise RuntimeError("Resposta inesperada do Gemini")
+    except (KeyError, IndexError, TypeError) as exc:  # pragma: no cover - defensive parsing
+        raise RuntimeError("Resposta inesperada do Gemini") from exc
 
 
 def build_fallback_message(panel_name: str) -> str:
     return f"Atualização detectada no painel '{panel_name}'. Resumo automático indisponível no momento."
 
 
-# ===================== WhatsApp Cloud API =====================
-
 def _graph_messages_endpoint() -> str:
-    # Ex.: https://graph.facebook.com/v21.0/<PHONE_NUMBER_ID>/messages
-    return f"{META_API_BASE}/{META_API_VERSION}/{META_PHONE_NUMBER_ID}/messages"
+    return f"{settings.meta_api_base.rstrip('/')}/{settings.meta_api_version}/{settings.meta_phone_number_id}/messages"
 
 
-def send_whatsapp_template(to_e164: str, vars_list: List[str], url_param: Optional[str] = None) -> Dict[str, object]:
-    """
-    Envia TEMPLATE (obrigatório fora da janela de 24h).
-    vars_list = [nome_qvf, top3, resumo, hash_curto, timestamp]
-    Ajuste a contagem para bater com seu template aprovado.
-    """
-    if not (META_PERMANENT_TOKEN and META_PHONE_NUMBER_ID):
+def _whatsapp_headers() -> Optional[Dict[str, str]]:
+    if not (settings.meta_permanent_token and settings.meta_phone_number_id):
+        return None
+    return {
+        "Authorization": f"Bearer {settings.meta_permanent_token}",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=0.5, min=1, max=8),
+    retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError)),
+)
+def _post_whatsapp(payload: Dict[str, Any], headers: Dict[str, str]) -> httpx.Response:
+    with httpx.Client(timeout=_http_timeout()) as client:
+        response = client.post(_graph_messages_endpoint(), headers=headers, json=payload)
+        if response.status_code == 429 or response.status_code >= 500:
+            raise httpx.HTTPStatusError(
+                f"WhatsApp HTTP {response.status_code}",
+                request=response.request,
+                response=response,
+            )
+        response.raise_for_status()
+        return response
+
+
+def send_whatsapp_template(to_e164: str, vars_list: List[str]) -> Dict[str, Any]:
+    headers = _whatsapp_headers()
+    if headers is None:
         return {"status": "skipped_no_whatsapp_credentials"}
-
-    headers = {"Authorization": f"Bearer {META_PERMANENT_TOKEN}", "Content-Type": "application/json"}
-
-    components = [
-        {"type": "body", "parameters": [{"type": "text", "text": v} for v in vars_list]}
-    ]
-    # Se seu template tiver botão URL com placeholder, habilite este bloco:
-    if url_param is not None:
-        components.append({
-            "type": "button",
-            "sub_type": "url",
-            "index": "0",
-            "parameters": [{"type": "text", "text": url_param}],
-        })
 
     payload = {
         "messaging_product": "whatsapp",
         "to": to_e164,
         "type": "template",
-        "template": {"name": WHATSAPP_TEMPLATE_NAME, "language": {"code": WHATSAPP_TEMPLATE_LANG}, "components": components},
+        "template": {
+            "name": settings.whatsapp_template_name,
+            "language": {"code": settings.whatsapp_template_lang},
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": value} for value in vars_list],
+                }
+            ],
+        },
     }
 
-    # Retry simples p/ 429/5xx
-    last = None
-    for attempt in range(3):
-        r = requests.post(_graph_messages_endpoint(), headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
-        if r.status_code not in (429,) and r.status_code < 500:
-            try:
-                r.raise_for_status()
-                mid = (r.json().get("messages") or [{}])[0].get("id")
-                return {"status": "ok", "id": mid, "http": r.status_code}
-            except Exception as exc:
-                logger.error("Erro WhatsApp template: %s | resp=%s", exc, r.text)
-                return {"status": "error", "error": str(exc), "http": r.status_code, "response": r.text}
-        time.sleep(2 * (attempt + 1))
-        last = r
-    return {"status": "error", "http": getattr(last, "status_code", None), "response": getattr(last, "text", None)}
+    try:
+        response = _post_whatsapp(payload, headers)
+        mid = (response.json().get("messages") or [{}])[0].get("id")
+        return {"status": "ok", "id": mid, "http": response.status_code}
+    except httpx.HTTPStatusError as exc:
+        logger.error("Erro WhatsApp template: %s | resp=%s", exc, exc.response.text, extra={"phone": to_e164})
+        return {
+            "status": "error",
+            "error": str(exc),
+            "http": exc.response.status_code,
+            "response": exc.response.text,
+        }
+    except httpx.RequestError as exc:  # pragma: no cover - networking issues
+        logger.error("Erro WhatsApp template: %s", exc, extra={"phone": to_e164})
+        return {"status": "error", "error": str(exc)}
 
 
-def send_whatsapp_text(to_e164: str, text: str) -> Dict[str, object]:
-    """
-    Fallback de texto livre (só funciona se o usuário falou nas últimas 24h).
-    """
-    if not (META_PERMANENT_TOKEN and META_PHONE_NUMBER_ID):
+def send_whatsapp_text(to_e164: str, panel_name: str, resumo: str, top3: str, hash_curto: str, ts_local: str) -> Dict[str, Any]:
+    headers = _whatsapp_headers()
+    if headers is None:
         return {"status": "skipped_no_whatsapp_credentials"}
 
-    headers = {"Authorization": f"Bearer {META_PERMANENT_TOKEN}", "Content-Type": "application/json"}
-    payload = {"messaging_product": "whatsapp", "to": to_e164, "type": "text", "text": {"body": text}}
+    body_text = (
+        f"Atualização no QVF *{panel_name}*\n\n"
+        f"Mudanças:\n{top3}\n\n"
+        f"Resumo:\n{resumo}\n\n"
+        f"Hash: {hash_curto} | {ts_local}"
+    )
+
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": to_e164,
+        "type": "text",
+        "text": {"body": body_text},
+    }
 
     try:
-        r = requests.post(_graph_messages_endpoint(), headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
-        r.raise_for_status()
-        mid = (r.json().get("messages") or [{}])[0].get("id")
-        return {"status": "ok", "id": mid, "http": r.status_code}
-    except Exception as exc:
-        logger.error("Erro WhatsApp text: %s | resp=%s", exc, getattr(locals().get("r", None), "text", ""))
-        return {"status": "error", "error": str(exc), "response": getattr(locals().get("r", None), "text", "")}
+        response = _post_whatsapp(payload, headers)
+        mid = (response.json().get("messages") or [{}])[0].get("id")
+        return {"status": "ok", "id": mid, "http": response.status_code}
+    except httpx.HTTPStatusError as exc:
+        logger.error("Erro WhatsApp texto: %s | resp=%s", exc, exc.response.text, extra={"phone": to_e164})
+        return {
+            "status": "error",
+            "error": str(exc),
+            "http": exc.response.status_code,
+            "response": exc.response.text,
+        }
+    except httpx.RequestError as exc:  # pragma: no cover
+        logger.error("Erro WhatsApp texto: %s", exc, extra={"phone": to_e164})
+        return {"status": "error", "error": str(exc)}
 
-
-# ===================== FastAPI =====================
 
 @app.get("/health")
-def health():
+def health() -> Dict[str, str]:
     return {"status": "ok"}
 
 
 @app.post("/enviar")
-async def enviar(req: Request):
-    try:
-        payload = await req.json()
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="JSON inválido") from exc
+async def enviar(payload: WebhookPayload, _: None = Depends(verify_token)) -> Dict[str, Any]:
+    panel = payload.panel
+    panel_name = panel.display_name
 
-    panel = payload.get("panel", {}) or {}
-    diff = payload.get("diff", {}) or {}
-    phones = payload.get("authorized_phones") or []
-    instructions = payload.get("instrucoes")
-    panel_name = panel.get("name") or panel.get("file_name") or "Painel"
-
-    # Monta prompt para Gemini
-    prompt = build_prompt(panel, diff, extra=str(instructions) if instructions else None)
+    prompt = build_prompt(panel, payload.diff, extra=payload.instrucoes)
 
     try:
         resumo = call_gemini(prompt)
-    except Exception as exc:
-        logger.warning("Falha ao gerar texto com Gemini: %s", exc)
+    except Exception as exc:  # pragma: no cover - depende de ambiente externo
+        logger.warning("Falha ao gerar texto com Gemini: %s", exc, extra={"panel": panel_name})
         resumo = build_fallback_message(panel_name)
 
-    # Top3 mudanças (bullets curtos)
-    changes = summarize_diff(diff)
-    top3 = "\n".join([f"• {c}" for c in changes[:3]]) or "• Atualizações internas (manifest)"
+    changes = summarize_diff(payload.diff)
+    top3 = "\n".join(f"- {item}" for item in changes[:3]) or "- Atualizações internas (manifest)"
     if len(changes) > 3:
-        top3 += f"\n(+{len(changes)-3})"
+        top3 += f"\n(+{len(changes) - 3})"
 
-    # Hash curto (se vier no payload)
-    hash_hex = str(panel.get("hash") or diff.get("hash") or payload.get("hash") or "")
-    hash_curto = (hash_hex[:7] if hash_hex else "—")
-
+    hash_hex = panel.hash or payload.sha256 or payload.hash
+    hash_curto = hash_hex[:7] if hash_hex else "-"
     ts_local = time.strftime("%Y-%m-%d %H:%M:%S")
 
-    # Telefones: se não vierem no payload, usa DESTINATION_PHONE do .env
-    if not phones and DESTINATION_PHONE:
-        phones = [{"phone_e164": DESTINATION_PHONE}]
+    phones = payload.authorized_phones
+    if not phones and settings.destination_phone:
+        phones = [PhoneInfo(phone_e164=settings.destination_phone)]
 
-    deliveries: List[Dict[str, object]] = []
+    deliveries: List[Dict[str, Any]] = []
     for record in phones:
-        phone_number = record.get("phone_e164")
+        phone_number = record.phone_e164
         if not phone_number:
             continue
 
-        # 1) Tente enviar TEMPLATE (Cloud API compliance)
         vars_list = [panel_name, top3, resumo[:900], hash_curto, ts_local]
-        tpl = send_whatsapp_template(phone_number, vars_list)
-
-        if tpl.get("status") == "ok":
-            deliveries.append({"to": phone_number, **tpl})
+        template_result = send_whatsapp_template(phone_number, vars_list)
+        deliveries.append({"to": phone_number, **template_result})
+        if template_result.get("status") == "ok":
             continue
 
-        # 2) Fallback: texto livre (só funciona na janela de 24h)
-        text = (
-            f"🚨 Atualização no QVF *{panel_name}*\n\n"
-            f"🧩 Mudanças:\n{top3}\n\n"
-            f"📝 Resumo:\n{resumo}\n\n"
-            f"🔎 Hash: {hash_curto} | ⏱️ {ts_local}"
-        )
-        txt = send_whatsapp_text(phone_number, text)
-        deliveries.append({"to": phone_number, **txt})
+        text_result = send_whatsapp_text(phone_number, panel_name, resumo[:1000], top3, hash_curto, ts_local)
+        deliveries.append({"to": phone_number, **text_result})
 
     delivered = [d for d in deliveries if d.get("status") == "ok"]
     failed = [d for d in deliveries if d.get("status") == "error"]
@@ -270,10 +383,11 @@ async def enviar(req: Request):
         "failed": failed,
         "skipped": skipped,
         "preview_message": resumo,
-        "template_used": WHATSAPP_TEMPLATE_NAME,
+        "template_used": settings.whatsapp_template_name,
     }
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover
     import uvicorn
+
     uvicorn.run(app, host="127.0.0.1", port=8001)

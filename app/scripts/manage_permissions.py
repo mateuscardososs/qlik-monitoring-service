@@ -4,7 +4,7 @@ import argparse
 import logging
 from pathlib import Path
 
-from app.database import Base, create_engine_from_url, create_session_factory
+from app.database import create_all, get_session, init_engine
 from app.repo import Repo
 from app.settings import PermissionLevel, load_settings
 
@@ -28,11 +28,10 @@ def main() -> None:
     args = parse_args()
     settings = load_settings()
 
-    engine = create_engine_from_url(settings.database_url)
-    Base.metadata.create_all(engine)
-    session_factory = create_session_factory(engine)
+    init_engine(settings.database_url)
+    create_all()
 
-    session = session_factory()
+    session = get_session()
     repo = Repo(session)
 
     try:

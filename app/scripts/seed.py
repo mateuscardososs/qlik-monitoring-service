@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 from typing import Dict, Iterable, Tuple
 
-from app.database import Base, create_engine_from_url, create_session_factory
+from app.database import create_all, get_session, init_engine
 from app.repo import Repo
 from app.settings import PermissionLevel, load_settings
 
@@ -25,9 +25,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = load_settings()
 
-    engine = create_engine_from_url(settings.database_url)
-    Base.metadata.create_all(engine)
-    session_factory = create_session_factory(engine)
+    init_engine(settings.database_url)
+    create_all()
 
     qvf_dir = settings.qvf_dir_path
     if not qvf_dir.exists():
@@ -39,7 +38,7 @@ def main() -> None:
         logging.warning("No QVF files found in %s", qvf_dir)
         return
 
-    session = session_factory()
+    session = get_session()
     repo = Repo(session)
     try:
         for qvf in qvf_files:
