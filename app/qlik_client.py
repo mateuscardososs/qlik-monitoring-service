@@ -68,10 +68,10 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
     if not zipfile.is_zipfile(path):
         st = os.stat(path)
         pseudo_item = {
-            "filename": "__QVF_FILE__",  # identificador lógico do arquivo como um todo
+            "filename": "__QVF_FILE__", 
             "file_size": st.st_size,
             "compressed_size": st.st_size,
-            # usa os 8 primeiros caracteres do SHA como 'crc' sintético para detectar mudança
+            
             "crc": calculate_sha256(path)[:8],
             "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
         }
@@ -105,7 +105,6 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
                     with archive.open(candidate) as handle:
                         metadata_snippets[candidate] = _read_text(handle)
     except BadZipFile:
-        # por segurança: se falhar aqui, volta ao modo opaco
         logger.warning("Arquivo QVF inválido ou corrompido", extra={"file_path": str(path)})
         st = os.stat(path)
         pseudo_item = {
@@ -192,7 +191,6 @@ def check_one_qvf(
             repo.session.rollback()
             raise
 
-        # Não há mais 'error' para QVF não-ZIP; só pulamos notificação se realmente não houve diff
         skip_notification = not any(diff.values())
 
         return CheckResult(

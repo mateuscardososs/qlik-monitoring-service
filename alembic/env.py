@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import logging
 from logging.config import fileConfig
+import os # <-- Adicionado para acessar variáveis de ambiente
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import pool, create_engine # Removida a importação de engine_from_config
 
 from app.database import Base
 from app.settings import load_settings
@@ -20,7 +21,9 @@ target_metadata = Base.metadata
 
 def get_database_url() -> str:
     settings = load_settings()
-    return settings.database_url
+    # Garante que a URL seja uma string simples, eliminando quaisquer
+    # problemas de tipo ou codificação na fonte.
+    return str(settings.database_url) 
 
 
 def run_migrations_offline() -> None:
@@ -38,12 +41,18 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    configuration = config.get_section(config.config_ini_section, {}).copy()
-    configuration["sqlalchemy.url"] = get_database_url()
-
-    connectable = engine_from_config(
-        configuration,
-        prefix="sqlalchemy.",
+    settings = load_settings() 
+    
+    # --- BLOCO: LIMPEZA DE VARIÁVEIS DE AMBIENTE PostgreSQL ---
+    # Remove variáveis que poderiam forçar o uso do driver psycopg2.
+    for key in ['PGDATABASE', 'PGUSER', 'PGPASSWORD', 'DATABASE_URL']:
+        if key in os.environ:
+            del os.environ[key]
+    # --- FIM DA LIMPEZA ---
+    
+    # Cria o motor de conexão usando a URL limpa do Settings (sqlite:///./app.db)
+    connectable = create_engine(
+        settings.database_url, # Usando a URL limpa
         poolclass=pool.NullPool,
     )
 

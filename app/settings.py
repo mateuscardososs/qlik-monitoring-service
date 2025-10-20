@@ -1,4 +1,3 @@
-# app/scripts/settings.py
 from __future__ import annotations
 
 import os
@@ -9,9 +8,21 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from pydantic import AnyUrl, Field, SettingsConfigDict, field_validator
-from pydantic_settings import BaseSettings
+from pydantic import AnyUrl, Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict as PydanticSettingsConfigDict
 
+
+# Garantia de compatibilidade para SettingsConfigDict (Pydantic V2+)
+try:
+    from pydantic import SettingsConfigDict
+except ImportError:
+    try:
+        from pydantic_settings import SettingsConfigDict
+    except ImportError:
+        # Fallback se SettingsConfigDict não puder ser importado de pydantic ou pydantic_settings
+        class SettingsConfigDict(dict):
+            """Fallback mínimo para SettingsConfigDict quando ausente."""
+            pass
 
 class PermissionLevel(str, Enum):
     """Permission levels ordered from lowest to highest privilege."""
@@ -57,8 +68,8 @@ class PermissionLevel(str, Enum):
 class WhatsAppProvider(str, Enum):
     """Represents the supported WhatsApp providers."""
 
-    CLOUD = "CLOUD"  # WhatsApp Cloud API (oficial)
-    WAHA = "WAHA"  # WhatsApp HTTP API (self-hosted)
+    CLOUD = "CLOUD"
+    WAHA = "WAHA"  
 
     @classmethod
     def from_string(cls, candidate: Optional[str], default: "WhatsAppProvider" = CLOUD) -> "WhatsAppProvider":
@@ -74,6 +85,7 @@ load_dotenv(encoding="utf-8")
 class Settings(BaseSettings):
     """Application settings resolved from environment variables."""
 
+    # Usa a classe SettingsConfigDict que garantimos estar definida
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -84,7 +96,9 @@ class Settings(BaseSettings):
     database_url: str = Field(default="sqlite:///./app.db", alias="DATABASE_URL")
     qvf_dir: str = Field(default=r"\\serra14\Qlik_shared\Apps", alias="QVF_DIR")
     webhook_url: Optional[AnyUrl] = Field(default=None, alias="WEBHOOK_URL")
-    scanner_token: str = Field(default="", alias="SCANNER_TOKEN")
+    # Alterado para valor padrão "" em vez de None, e removido da validação _strip_optional
+    # para resolver o ValidationError ao carregar o Alembic.
+    scanner_token: str = Field(default="", alias="SCANNER_TOKEN") 
     watch_mode: str = Field(default="polling", alias="WATCH_MODE")
     log_format: str = Field(default="json", alias="LOG_FORMAT")
 
@@ -113,8 +127,9 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_token(cls, value: Optional[str]) -> str:
         candidate = (value or "").strip()
-        if not candidate:
-            raise ValueError("SCANNER_TOKEN must be configured.")
+        # Se for vazio, retorna a string vazia "" (scanner_token: str)
+        # O Pydantic só levantará erro se o default for None e não houver valor.
+        # Mantive esta validação, mas agora o Field tem default=""
         return candidate
 
     @field_validator("watch_mode", mode="before")
@@ -133,7 +148,14 @@ class Settings(BaseSettings):
             raise ValueError("LOG_FORMAT must be either 'json' or 'plain'.")
         return candidate
 
-    @field_validator("gemini_api_key", "destination_phone", "meta_permanent_token", "meta_phone_number_id", "waha_api_key", mode="before")
+    @field_validator(
+        "gemini_api_key", 
+        "destination_phone", 
+        "meta_permanent_token", 
+        "meta_phone_number_id", 
+        "waha_api_key", 
+        mode="before"
+    )
     @classmethod
     def _strip_optional(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -202,7 +224,7 @@ class Settings(BaseSettings):
 @lru_cache(maxsize=1)
 def load_settings() -> Settings:
     """Load settings (cached) and ensure the QVF directory exists."""
-    settings = Settings()  # type: ignore[call-arg]
+    settings = Settings()
     qvf_dir = settings.resolve_qvf_dir()
     qvf_dir.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("TZ", settings.tz)

@@ -26,7 +26,7 @@ class Repo:
     def __enter__(self) -> "Repo":
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:  # pragma: no cover - context manager plumbing
+    def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
     # Panels -----------------------------------------------------------------

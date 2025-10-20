@@ -31,14 +31,14 @@ class MaskSecretsFilter(logging.Filter):
             masked = masked.replace(secret, "***")
         return masked
 
-    def filter(self, record: logging.LogRecord) -> bool:  # pragma: no cover - defensive logging filter
+    def filter(self, record: logging.LogRecord) -> bool:
         if not self.secrets:
             return True
         if isinstance(record.msg, str):
             record.msg = self._mask(record.msg)
         if isinstance(record.args, tuple):
             record.args = tuple(self._mask(arg) if isinstance(arg, str) else arg for arg in record.args)
-        for key, value in list(record.__dict__.items()):
+        for key, value in record.__dict__.items():
             if isinstance(value, str):
                 record.__dict__[key] = self._mask(value)
         return True
@@ -72,7 +72,7 @@ class JsonFormatter(logging.Formatter):
             log_dict["exc_info"] = self.formatException(record.exc_info)
         if record.stack_info:
             log_dict["stack_info"] = record.stack_info
-        for key, value in list(record.__dict__.items()):
+        for key, value in record.__dict__.items():
             if key.startswith("_"):
                 continue
             if key in log_dict:
