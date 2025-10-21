@@ -7,22 +7,16 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv
-from pydantic import AnyUrl, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict as PydanticSettingsConfigDict
-
+# from dotenv import load_dotenv # <--- Linha removida
+from pydantic import AnyUrl, Field, field_validator, ValidationError
+from pydantic_settings import BaseSettings
 
 # Garantia de compatibilidade para SettingsConfigDict (Pydantic V2+)
 try:
-    from pydantic import SettingsConfigDict
+    from pydantic_settings import SettingsConfigDict
 except ImportError:
-    try:
-        from pydantic_settings import SettingsConfigDict
-    except ImportError:
-        # Fallback se SettingsConfigDict não puder ser importado de pydantic ou pydantic_settings
-        class SettingsConfigDict(dict):
-            """Fallback mínimo para SettingsConfigDict quando ausente."""
-            pass
+    from pydantic import ConfigDict as SettingsConfigDict  # type: ignore[no-redef]
+
 
 class PermissionLevel(str, Enum):
     """Permission levels ordered from lowest to highest privilege."""
@@ -69,7 +63,7 @@ class WhatsAppProvider(str, Enum):
     """Represents the supported WhatsApp providers."""
 
     CLOUD = "CLOUD"
-    WAHA = "WAHA"  
+    WAHA = "WAHA"
 
     @classmethod
     def from_string(cls, candidate: Optional[str], default: "WhatsAppProvider" = CLOUD) -> "WhatsAppProvider":
@@ -79,13 +73,14 @@ class WhatsAppProvider(str, Enum):
         return cls.WAHA if candidate == "WAHA" else cls.CLOUD
 
 
-load_dotenv(encoding="utf-8")
+# load_dotenv(encoding="utf-8") # <--- Linha removida
 
 
 class Settings(BaseSettings):
     """Application settings resolved from environment variables."""
 
     # Usa a classe SettingsConfigDict que garantimos estar definida
+    # Ela é responsável por carregar o .env automaticamente.
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -96,9 +91,10 @@ class Settings(BaseSettings):
     database_url: str = Field(default="sqlite:///./app.db", alias="DATABASE_URL")
     qvf_dir: str = Field(default=r"\\serra14\Qlik_shared\Apps", alias="QVF_DIR")
     webhook_url: Optional[AnyUrl] = Field(default=None, alias="WEBHOOK_URL")
-    # Alterado para valor padrão "" em vez de None, e removido da validação _strip_optional
-    # para resolver o ValidationError ao carregar o Alembic.
-    scanner_token: str = Field(default="", alias="SCANNER_TOKEN") 
+    # Token é obrigatório (Field(...)) e não pode ser vazio (validador)
+    # Isso impede que o scanner ou webhook iniciem sem segurança.
+    scanner_token: str = Field(..., alias="SCANNER_TOKEN")
+
     watch_mode: str = Field(default="polling", alias="WATCH_MODE")
     log_format: str = Field(default="json", alias="LOG_FORMAT")
 
@@ -126,10 +122,10 @@ class Settings(BaseSettings):
     @field_validator("scanner_token", mode="before")
     @classmethod
     def _validate_token(cls, value: Optional[str]) -> str:
+        """Valida que o token foi fornecido e não está vazio."""
         candidate = (value or "").strip()
-        # Se for vazio, retorna a string vazia "" (scanner_token: str)
-        # O Pydantic só levantará erro se o default for None e não houver valor.
-        # Mantive esta validação, mas agora o Field tem default=""
+        if not candidate:
+            raise ValueError("SCANNER_TOKEN must be set and cannot be empty.")
         return candidate
 
     @field_validator("watch_mode", mode="before")
@@ -149,12 +145,12 @@ class Settings(BaseSettings):
         return candidate
 
     @field_validator(
-        "gemini_api_key", 
-        "destination_phone", 
-        "meta_permanent_token", 
-        "meta_phone_number_id", 
-        "waha_api_key", 
-        mode="before"
+        "gemini_api_key",
+        "destination_phone",
+        "meta_permanent_token",
+        "meta_phone_number_id",
+        "waha_api_key",
+        mode="before",
     )
     @classmethod
     def _strip_optional(cls, value: Optional[str]) -> Optional[str]:

@@ -254,10 +254,12 @@ def notify_webhook(settings: Settings, payload: Dict[str, Any], context: Dict[st
     try:
         response = _post_with_retry(str(settings.webhook_url), settings.scanner_token, payload, _http_timeout(settings))
     except httpx.HTTPStatusError as exc:
-        extra = dict(context)
-        extra["status_code"] = exc.response.status_code
-        extra["body"] = exc.response.text[:512]
-        logger.error("Webhook retornou erro HTTP", extra=extra)
+        error_context = {
+            **context,
+            "status_code": exc.response.status_code,
+            "webhook_response": exc.response.text[:512],
+        }
+        logger.error("Webhook retornou erro HTTP", extra=error_context)
         return
     except httpx.RequestError as exc:
         logger.error("Falha ao chamar webhook: %s", exc, extra=context)
@@ -284,9 +286,10 @@ def _process_result(
     _log_diff_details(result)
 
     authorized = _get_authorized(session_factory, result.panel_id, settings.default_min_permission)
+    logger.info("Encontrados %d destinatários autorizados", len(authorized), extra=context)
     if not authorized:
         logger.warning(
-            "Painel sem destinatários autorizados (>= %s)",
+            "Painel sem destinatários autorizados (>= %s), notificação ignorada",
             settings.default_min_permission.value,
             extra=context,
         )

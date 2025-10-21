@@ -6,7 +6,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Body, Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
@@ -54,7 +54,7 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-        for field in ("panel", "status_code", "phone"):
+        for field in ("panel_id", "panel_name", "hash_prefix", "status_code", "phone"):
             value = getattr(record, field, None)
             if value is not None:
                 payload[field] = value
@@ -279,7 +279,12 @@ def send_whatsapp_template(to_e164: str, vars_list: List[str]) -> Dict[str, Any]
         mid = (response.json().get("messages") or [{}])[0].get("id")
         return {"status": "ok", "id": mid, "http": response.status_code}
     except httpx.HTTPStatusError as exc:
-        logger.error("Erro WhatsApp template: %s | resp=%s", exc, exc.response.text, extra={"phone": to_e164})
+        error_context = {
+            "phone": to_e164,
+            "status_code": exc.response.status_code,
+            "response_text": exc.response.text,
+        }
+        logger.error("Erro WhatsApp template: %s", exc, extra=error_context)
         return {
             "status": "error",
             "error": str(exc),
@@ -315,7 +320,12 @@ def send_whatsapp_text(to_e164: str, panel_name: str, resumo: str, top3: str, ha
         mid = (response.json().get("messages") or [{}])[0].get("id")
         return {"status": "ok", "id": mid, "http": response.status_code}
     except httpx.HTTPStatusError as exc:
-        logger.error("Erro WhatsApp texto: %s | resp=%s", exc, exc.response.text, extra={"phone": to_e164})
+        error_context = {
+            "phone": to_e164,
+            "status_code": exc.response.status_code,
+            "response_text": exc.response.text,
+        }
+        logger.error("Erro WhatsApp texto: %s", exc, extra=error_context)
         return {
             "status": "error",
             "error": str(exc),
@@ -333,16 +343,27 @@ def health() -> Dict[str, str]:
 
 
 @app.post("/enviar")
-async def enviar(payload: WebhookPayload, _: None = Depends(verify_token)) -> Dict[str, Any]:
+async def enviar(
+    payload: WebhookPayload = Body(...),
+    _: None = Depends(verify_token),
+) -> Dict[str, Any]:
     panel = payload.panel
     panel_name = panel.display_name
+    hash_hex = panel.hash or payload.sha256 or payload.hash
+
+    # Contexto de log para todas as operações desta requisição
+    log_context = {
+        "panel_id": panel.id,
+        "panel_name": panel_name,
+        "hash_prefix": hash_hex[:7] if hash_hex else "-",
+    }
 
     prompt = build_prompt(panel, payload.diff, extra=payload.instrucoes)
-
+    logger.info("Processando webhook para o painel", extra=log_context)
     try:
         resumo = call_gemini(prompt)
     except Exception as exc:  # pragma: no cover - depende de ambiente externo
-        logger.warning("Falha ao gerar texto com Gemini: %s", exc, extra={"panel": panel_name})
+        logger.warning("Falha ao gerar texto com Gemini: %s", exc, extra=log_context)
         resumo = build_fallback_message(panel_name)
 
     changes = summarize_diff(payload.diff)
@@ -350,7 +371,6 @@ async def enviar(payload: WebhookPayload, _: None = Depends(verify_token)) -> Di
     if len(changes) > 3:
         top3 += f"\n(+{len(changes) - 3})"
 
-    hash_hex = panel.hash or payload.sha256 or payload.hash
     hash_curto = hash_hex[:7] if hash_hex else "-"
     ts_local = time.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -366,12 +386,12 @@ async def enviar(payload: WebhookPayload, _: None = Depends(verify_token)) -> Di
 
         vars_list = [panel_name, top3, resumo[:900], hash_curto, ts_local]
         template_result = send_whatsapp_template(phone_number, vars_list)
-        deliveries.append({"to": phone_number, **template_result})
+        deliveries.append({"to": phone_number, "type": "template", **template_result})
         if template_result.get("status") == "ok":
             continue
 
         text_result = send_whatsapp_text(phone_number, panel_name, resumo[:1000], top3, hash_curto, ts_local)
-        deliveries.append({"to": phone_number, **text_result})
+        deliveries.append({"to": phone_number, "type": "text_fallback", **text_result})
 
     delivered = [d for d in deliveries if d.get("status") == "ok"]
     failed = [d for d in deliveries if d.get("status") == "error"]
@@ -385,6 +405,7 @@ async def enviar(payload: WebhookPayload, _: None = Depends(verify_token)) -> Di
         "preview_message": resumo,
         "template_used": settings.whatsapp_template_name,
     }
+    logger.info("Processamento do webhook concluído", extra=log_context)
 
 
 if __name__ == "__main__":  # pragma: no cover
