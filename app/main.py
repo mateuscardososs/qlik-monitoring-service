@@ -15,12 +15,12 @@ from .qlik_client import CheckResult, check_one_qvf
 from .repo import Repo
 from .settings import PermissionLevel, Settings, load_settings
 
+# Nível de log personalizado para sucesso
 OK_LEVEL = logging.INFO + 5
 
 
 class MaskSecretsFilter(logging.Filter):
-    """Filter that redacts sensitive values from log records."""
-
+    """Filtro para ocultar valores sensíveis dos registos de log."""
     def __init__(self, secrets: Iterable[str]) -> None:
         super().__init__()
         self.secrets = [secret for secret in secrets if secret]
@@ -45,8 +45,7 @@ class MaskSecretsFilter(logging.Filter):
 
 
 class JsonFormatter(logging.Formatter):
-    """JSON formatter used when LOG_FORMAT=json."""
-
+    """Formatador JSON para logs estruturados."""
     def __init__(self, secrets: Iterable[str]) -> None:
         super().__init__()
         self.secrets = [secret for secret in secrets if secret]
@@ -70,24 +69,13 @@ class JsonFormatter(logging.Formatter):
                 log_dict[field] = value
         if record.exc_info:
             log_dict["exc_info"] = self.formatException(record.exc_info)
-        if record.stack_info:
-            log_dict["stack_info"] = record.stack_info
-        for key, value in record.__dict__.items():
-            if key.startswith("_"):
-                continue
-            if key in log_dict:
-                continue
-            if isinstance(value, (str, int, float, bool)):
-                log_dict[key] = value
-        log_dict = {
-            key: self._mask(str(value)) if isinstance(value, str) else value for key, value in log_dict.items()
-        }
+        
+        # Garante que caracteres UTF-8 (acentos) sejam logados corretamente
         return json.dumps(log_dict, ensure_ascii=False)
 
 
 class PlainFormatter(logging.Formatter):
-    """Plain text formatter retaining contextual fields."""
-
+    """Formatador de texto simples com campos contextuais."""
     template = "%(asctime)s %(levelname)s %(name)s panel_id=%(panel_id)s file=%(file_name)s %(message)s"
 
     def __init__(self) -> None:
@@ -102,19 +90,16 @@ class PlainFormatter(logging.Formatter):
 
 
 def _to_log_level(name: str) -> int:
+    """Converte o nome do nível de log para o valor inteiro correspondente."""
     mapping = {
-        "CRITICAL": logging.CRITICAL,
-        "ERROR": logging.ERROR,
-        "WARNING": logging.WARNING,
-        "INFO": logging.INFO,
-        "DEBUG": logging.DEBUG,
-        "TRACE": 5,
+        "CRITICAL": logging.CRITICAL, "ERROR": logging.ERROR, "WARNING": logging.WARNING,
+        "INFO": logging.INFO, "DEBUG": logging.DEBUG, "TRACE": 5,
     }
     return mapping.get(name.upper(), logging.INFO)
 
 
 def configure_logging(settings: Settings) -> None:
-    """Configure structured logging for the service with contextual fields."""
+    """Configura o logging estruturado para o serviço."""
     handler = logging.StreamHandler()
 
     if settings.log_format == "json":
@@ -137,95 +122,79 @@ logger = logging.getLogger(__name__)
 
 
 def _log_ok(message: str, *args: Any, **kwargs: Any) -> None:
+    """Função auxiliar para logar mensagens de sucesso no nível OK."""
     if logger.isEnabledFor(OK_LEVEL):
         logger.log(OK_LEVEL, message, *args, **kwargs)
 
 
 def _list_qvf_files(directory: Path) -> List[Path]:
+    """Lista todos os arquivos .qvf num diretório."""
     return sorted(directory.glob("*.qvf"))
 
 
-def _get_authorized(
+def _get_authorized_contacts(
     session_factory: Callable[[], Session],
     panel_id: int,
     min_level: PermissionLevel,
-) -> List[Dict[str, str]]:
+) -> List[Dict[str, Optional[str]]]:
+    """Busca os contactos autorizados (telefone e/ou e-mail) para um painel."""
     session = session_factory()
     try:
         repo = Repo(session)
-        return repo.get_authorized_phones(panel_id, min_level)
+        return repo.get_authorized_contacts(panel_id, min_level)
     finally:
         session.close()
 
 
 def _log_diff_details(result: CheckResult) -> None:
+    """Regista os detalhes de um diff (adicionado, removido, alterado)."""
     diff = result.diff
     context = {"panel_id": result.panel_id, "file_name": result.file_name, "hash_prefix": result.sha256[:7]}
-
+    
     added = diff.get("added", []) or []
     removed = diff.get("removed", []) or []
     changed = diff.get("changed", []) or []
 
-    if not added and not removed and not changed:
+    if not any([added, removed, changed]):
         logger.info("Diff vazio para o painel", extra=context)
         return
 
     for entry in added:
-        logger.info(
-            "Arquivo adicionado: %s (size=%s crc=%s)",
-            entry.get("filename"),
-            entry.get("file_size"),
-            entry.get("crc"),
-            extra=context,
-        )
+        logger.info("Ficheiro adicionado: %s (size=%s crc=%s)", entry.get("filename"), entry.get("file_size"), entry.get("crc"), extra=context)
     for entry in removed:
-        logger.info(
-            "Arquivo removido: %s (size=%s crc=%s)",
-            entry.get("filename"),
-            entry.get("file_size"),
-            entry.get("crc"),
-            extra=context,
-        )
+        logger.info("Ficheiro removido: %s (size=%s crc=%s)", entry.get("filename"), entry.get("file_size"), entry.get("crc"), extra=context)
     for entry in changed:
         before = entry.get("before", {}) or {}
         after = entry.get("after", {}) or {}
         logger.info(
-            "Arquivo alterado: %s (size %s -> %s, crc %s -> %s)",
-            entry.get("filename"),
-            before.get("file_size"),
-            after.get("file_size"),
-            before.get("crc"),
-            after.get("crc"),
-            extra=context,
+            "Ficheiro alterado: %s (size %s -> %s, crc %s -> %s)",
+            entry.get("filename"), before.get("file_size"), after.get("file_size"),
+            before.get("crc"), after.get("crc"), extra=context,
         )
 
 
-def _build_payload(result: CheckResult, authorized: Iterable[Dict[str, str]]) -> Dict[str, Any]:
-    """Montar payload compatível com o webhook seguro."""
+def _build_payload(result: CheckResult, authorized_contacts: Iterable[Dict[str, Optional[str]]]) -> Dict[str, Any]:
+    """Monta o payload JSON para enviar ao webhook."""
     return {
         "panel": {
-            "id": result.panel_id,
-            "name": result.panel_name,
-            "file_name": result.file_name,
-            "hash": result.sha256,
+            "id": result.panel_id, "name": result.panel_name,
+            "file_name": result.file_name, "hash": result.sha256,
         },
         "triggered_at": datetime.now(timezone.utc).isoformat(),
-        "hash": result.sha256,
-        "sha256": result.sha256,
+        "hash": result.sha256, "sha256": result.sha256,
         "previous_snapshot": result.previous_snapshot,
         "current_snapshot": result.current_snapshot,
         "diff": result.diff,
-        "authorized_phones": list(authorized),
+        "authorized_contacts": list(authorized_contacts),
         "instrucoes": "Gerar texto breve e executivo com mudanças (de → para) e percentuais.",
     }
 
 
 def _http_timeout(settings: Settings) -> httpx.Timeout:
+    """Cria um objeto de timeout para chamadas HTTP."""
     return httpx.Timeout(
-        timeout=settings.http_timeout,
-        connect=settings.http_timeout,
-        read=settings.http_timeout,
-        write=settings.http_timeout,
+        timeout=settings.http_timeout, connect=settings.http_timeout,
+        read=settings.http_timeout, write=settings.http_timeout,
     )
 
 
@@ -235,6 +204,7 @@ def _http_timeout(settings: Settings) -> httpx.Timeout:
     retry=retry_if_exception_type((httpx.TransportError, httpx.HTTPStatusError)),
 )
 def _post_with_retry(url: str, token: str, payload: Dict[str, Any], timeout: httpx.Timeout) -> httpx.Response:
+    """Faz um POST com retentativas em caso de falha."""
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json; charset=utf-8",
@@ -246,11 +216,10 @@ def _post_with_retry(url: str, token: str, payload: Dict[str, Any], timeout: htt
 
 
 def notify_webhook(settings: Settings, payload: Dict[str, Any], context: Dict[str, Any]) -> None:
-    """POST no webhook com retry/backoff para falhas transitórias."""
+    """Notifica o webhook com o payload de uma alteração."""
     if not settings.webhook_url:
         logger.warning("Webhook não configurado; envio ignorado", extra=context)
         return
-
     try:
         response = _post_with_retry(str(settings.webhook_url), settings.scanner_token, payload, _http_timeout(settings))
     except httpx.HTTPStatusError as exc:
@@ -264,7 +233,6 @@ def notify_webhook(settings: Settings, payload: Dict[str, Any], context: Dict[st
     except httpx.RequestError as exc:
         logger.error("Falha ao chamar webhook: %s", exc, extra=context)
         return
-
     _log_ok("Webhook disparado com sucesso / status=%s", response.status_code, extra=context)
 
 
@@ -273,76 +241,82 @@ def _process_result(
     settings: Settings,
     session_factory: Callable[[], Session],
 ) -> None:
+    """Processa um CheckResult: regista o diff, busca contactos e notifica."""
     context = {"panel_id": result.panel_id, "file_name": result.file_name, "hash_prefix": result.sha256[:7]}
-
+    
     if result.first_run:
-        logger.info("Primeira captura registrada para o painel", extra=context)
+        logger.info("Primeira captura registada para o painel", extra=context)
         return
-
+    
     if result.skip_notification:
         logger.info("Sem diferenças relevantes para notificar", extra=context)
         return
-
+    
     _log_diff_details(result)
-
-    authorized = _get_authorized(session_factory, result.panel_id, settings.default_min_permission)
-    logger.info("Encontrados %d destinatários autorizados", len(authorized), extra=context)
-    if not authorized:
+    
+    authorized_contacts = _get_authorized_contacts(session_factory, result.panel_id, settings.default_min_permission)
+    logger.info("Encontrados %d contactos autorizados", len(authorized_contacts), extra=context)
+    
+    if not authorized_contacts:
         logger.warning(
-            "Painel sem destinatários autorizados (>= %s), notificação ignorada",
-            settings.default_min_permission.value,
-            extra=context,
+            "Painel sem contactos autorizados (>= %s), notificação ignorada",
+            settings.default_min_permission.value, extra=context,
         )
         return
-
-    payload = _build_payload(result, authorized)
+    
+    payload = _build_payload(result, authorized_contacts)
     notify_webhook(settings, payload, context)
 
 
 def run_all(target_files: Optional[Iterable[Path]] = None) -> None:
+    """Executa a varredura completa em todos os arquivos QVF."""
     settings = load_settings()
     configure_logging(settings)
-
     init_engine(settings.database_url)
-    create_all()
-
+    
+    # create_all() é útil em dev, mas deve ser removido ou opcional em produção
+    # A gestão do schema deve ser feita exclusivamente pelo Alembic.
+    # create_all() 
+    
     qvf_dir = settings.resolve_qvf_dir()
     logger.info("Varredura iniciada", extra={"panel_id": "-", "file_name": str(qvf_dir)})
-
+    
     files: List[Path]
     if target_files:
         files = [Path(f) for f in target_files]
     else:
         files = _list_qvf_files(qvf_dir)
-
+    
     if not files:
-        logger.info("Nenhum arquivo QVF encontrado", extra={"panel_id": "-", "file_name": str(qvf_dir)})
+        logger.info("Nenhum ficheiro QVF encontrado", extra={"panel_id": "-", "file_name": str(qvf_dir)})
         return
-
+        
     session_factory: Callable[[], Session] = get_session
-
+    
     for path in files:
         context = {"panel_id": "-", "file_name": path.name}
-        logger.info("Processando arquivo", extra=context)
+        logger.info("Processando ficheiro", extra=context)
         try:
             result = check_one_qvf(str(path), session_factory=session_factory)
         except FileNotFoundError:
-            logger.warning("Arquivo não encontrado", extra=context)
+            logger.warning("Ficheiro não encontrado", extra=context)
             continue
-        except Exception as exc:  # pragma: no cover - guard against unexpected parsing failures
-            logger.error("Falha ao processar arquivo: %s", exc, extra=context)
+        except Exception as exc: # Captura de exceções genéricas para robustez
+            logger.error("Falha ao processar ficheiro: %s", exc, extra=context, exc_info=True)
             continue
-
+            
         if result is None:
-            logger.info("Nenhuma alteração detectada", extra=context)
+            logger.info("Nenhuma alteração detetada", extra=context)
             continue
-
+            
         _process_result(result, settings, session_factory)
 
 
 def main() -> None:
+    """Ponto de entrada principal para a execução única do scanner."""
     run_all()
 
 
 if __name__ == "__main__":
     main()
+

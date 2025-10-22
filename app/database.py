@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint, create_engine, func
 from sqlalchemy.engine import Engine
@@ -26,6 +26,8 @@ class Panel(Base):
         nullable=False,
         server_default=func.now(),
     )
+    schedule_cron: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, comment="Ex: '0 8 * * *' para 8h todo dia")
+    last_scheduled_notification_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     hash: Mapped["PanelHash"] = relationship(
         back_populates="panel",
@@ -38,7 +40,7 @@ class Panel(Base):
         uselist=False,
     )
     permissions = relationship(
-        "PhonePanelPermission",
+        "ContactPanelPermission",
         back_populates="panel",
         cascade="all, delete-orphan",
     )
@@ -80,33 +82,34 @@ class PanelSnapshot(Base):
     panel: Mapped[Panel] = relationship(back_populates="snapshot")
 
 
-class Phone(Base):
-    """Registered phone numbers in E.164 format."""
+class Contact(Base):
+    """Registered contacts with phone (E.164) and/or email."""
 
-    __tablename__ = "phones"
+    __tablename__ = "contacts"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    phone_e164: Mapped[str] = mapped_column(String(20), nullable=False, unique=True, index=True)
+    phone_e164: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, unique=True, index=True)
+    email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, unique=True, index=True)
 
     permissions = relationship(
-        "PhonePanelPermission",
-        back_populates="phone",
+        "ContactPanelPermission",
+        back_populates="contact",
         cascade="all, delete-orphan",
     )
 
 
-class PhonePanelPermission(Base):
-    """Permission level granted to a phone for a given panel."""
+class ContactPanelPermission(Base):
+    """Permission level granted to a contact for a given panel."""
 
-    __tablename__ = "phone_panel_permissions"
-    __table_args__ = (UniqueConstraint("phone_id", "panel_id", name="uq_phone_panel"),)
+    __tablename__ = "contact_panel_permissions"
+    __table_args__ = (UniqueConstraint("contact_id", "panel_id", name="uq_contact_panel"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    phone_id: Mapped[int] = mapped_column(ForeignKey("phones.id"), nullable=False)
+    contact_id: Mapped[int] = mapped_column(ForeignKey("contacts.id"), nullable=False)
     panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id"), nullable=False)
     permission_level: Mapped[str] = mapped_column(String(16), nullable=False)
 
-    phone: Mapped[Phone] = relationship(back_populates="permissions")
+    contact: Mapped[Contact] = relationship(back_populates="permissions")
     panel: Mapped[Panel] = relationship(back_populates="permissions")
 
 
@@ -174,3 +177,4 @@ def init_db(database_url: str, *, echo: bool = False) -> Engine:
     engine = init_engine(database_url, echo=echo)
     create_all()
     return engine
+
