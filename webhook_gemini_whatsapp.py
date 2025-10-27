@@ -19,7 +19,7 @@ settings = load_settings()
 
 
 # --- Configuração de Logging ---
-
+# ... (código de logging omitido por brevidade - MANTENHA O SEU CÓDIGO AQUI) ...
 class MaskSecretsFilter(logging.Filter):
     """Filtro que oculta valores sensíveis dos registos de log."""
 
@@ -125,10 +125,8 @@ def configure_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-
 configure_logging()
 logger = logging.getLogger("webhook")
-
 
 # --- Modelos Pydantic para Validação ---
 
@@ -242,10 +240,13 @@ def call_gemini(prompt: str, context: Dict) -> str:
         logger.error("GEMINI_API_KEY não configurada.", extra=context)
         raise RuntimeError("GEMINI_API_KEY não configurada")
 
+    # --- CORREÇÃO: Usar endpoint v1beta novamente ---
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
     )
+    # --- FIM DA CORREÇÃO ---
+
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         # Configurações de geração mais conservadoras
@@ -260,14 +261,24 @@ def call_gemini(prompt: str, context: Dict) -> str:
             response.raise_for_status() # Lança exceção para erros HTTP 4xx/5xx
             data = response.json()
             logger.info("Resposta recebida da Gemini.", extra=context)
-        # Extrai o texto da resposta
-        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+        # Extrai o texto da resposta (estrutura v1beta)
+        candidates = data.get("candidates")
+        if candidates and isinstance(candidates, list) and candidates[0].get("content", {}).get("parts"):
+            return candidates[0]["content"]["parts"][0].get("text", "").strip()
+        else:
+             logger.error(f"Estrutura inesperada na resposta da Gemini v1beta: {data}", extra=context)
+             raise RuntimeError("Estrutura inesperada na resposta da Gemini v1beta")
+
     except httpx.HTTPStatusError as exc:
         logger.error(f"Erro HTTP da Gemini: {exc.response.status_code} - {exc.response.text}", extra=context)
         raise
-    except (KeyError, IndexError, TypeError, httpx.RequestError) as exc:
+    except (KeyError, IndexError, TypeError, httpx.RequestError, RuntimeError) as exc:
         logger.error(f"Erro ao processar resposta da Gemini: {exc}", extra=context)
-        raise RuntimeError("Resposta inesperada ou falha na comunicação com Gemini") from exc
+        if isinstance(exc, httpx.RequestError):
+             raise RuntimeError("Falha na comunicação com Gemini") from exc
+        else:
+             raise RuntimeError("Resposta inesperada da Gemini") from exc
 
 
 def build_fallback_message(panel_name: str) -> str:
@@ -276,7 +287,7 @@ def build_fallback_message(panel_name: str) -> str:
 
 
 # --- Lógica de Envio de Notificações ---
-
+# ... (Funções _http_timeout, _post_whatsapp, _whatsapp_headers, send_whatsapp_template, send_whatsapp_text, send_email_notification omitidas por brevidade - MANTENHA AS SUAS VERSÕES CORRIGIDAS AQUI) ...
 def _http_timeout() -> httpx.Timeout:
     """Cria um objeto Timeout padrão para chamadas HTTP."""
     return httpx.Timeout(settings.http_timeout)
@@ -479,7 +490,6 @@ def send_email_notification(to_email: str, subject: str, body_html: str, context
              except Exception as e:
                  logger.warning(f"Erro ao fechar conexão SMTP: {e}", extra=log_context)
 
-
 # --- Endpoint Principal ---
 
 @app.get("/health", include_in_schema=False)
@@ -554,6 +564,7 @@ async def enviar(
             email_subject = f"Atualização no Painel Qlik: {panel_name}"
             # --- CORREÇÃO DA F-STRING ---
             newline_char = '\n' # Define a quebra de linha fora da f-string
+            resumo_html = resumo.replace(newline_char, '<br>') # Faz a substituição fora da f-string
             email_body_html = f"""
             <html>
             <head>
@@ -568,7 +579,7 @@ async def enviar(
             <body>
                 <p>Uma atualização foi detetada no painel QVF <strong>{panel_name}</strong>.</p>
                 <h2>Resumo das Mudanças</h2>
-                <p>{resumo.replace(newline_char, '<br>')}</p>
+                <p>{resumo_html}</p>
                 <h2>Detalhes</h2>
                 <pre>{top3}</pre>
                 <hr>
@@ -603,4 +614,3 @@ if __name__ == "__main__": # pragma: no cover
     logger.info("A iniciar servidor Uvicorn para desenvolvimento local...")
     # Configura host='0.0.0.0' para ser acessível na rede local se necessário
     uvicorn.run("webhook_gemini_whatsapp:app", host="127.0.0.1", port=8001, reload=True)
-
