@@ -88,6 +88,7 @@ def build_parser(default_dir: Path) -> argparse.ArgumentParser:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+    load_settings.cache_clear()
     settings = load_settings()
     parser = build_parser(settings.qvf_dir_path)
     args = parser.parse_args()

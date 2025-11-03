@@ -100,8 +100,50 @@ class Repo:
             for row in results
         ]
 
+    def get_authorized_phones(
+        self,
+        panel_id: int,
+        min_level: PermissionLevel,
+    ) -> List[Dict[str, Optional[str]]]:
+        """Alias compativel para testes antigos; delega para get_authorized_contacts."""
+        return self.get_authorized_contacts(panel_id, min_level)
+
     def close(self) -> None:
         """Fecha a sessão subjacente se esta pertencer a esta instância do repositório."""
         if self.session:
             self.session.close()
+
+    def get_or_create_phone(self, phone_e164: str) -> Contact:
+        """Garante a existência de um contacto identificado por telefone."""
+        stmt = select(Contact).where(Contact.phone_e164 == phone_e164)
+        contact = self.session.execute(stmt).scalar_one_or_none()
+        if not contact:
+            contact = Contact(phone_e164=phone_e164)
+            self.session.add(contact)
+            self.session.flush()
+        return contact
+
+    def set_phone_permission(
+        self,
+        contact: Contact,
+        panel: Panel,
+        level: PermissionLevel,
+    ) -> ContactPanelPermission:
+        """Associa um contacto a um painel com o nivel informado."""
+        stmt = select(ContactPanelPermission).where(
+            ContactPanelPermission.contact_id == contact.id,
+            ContactPanelPermission.panel_id == panel.id,
+        )
+        permission = self.session.execute(stmt).scalar_one_or_none()
+        if permission:
+            permission.permission_level = level.value
+        else:
+            permission = ContactPanelPermission(
+                contact_id=contact.id,
+                panel_id=panel.id,
+                permission_level=level.value,
+            )
+            self.session.add(permission)
+        self.session.flush()
+        return permission
 

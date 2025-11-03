@@ -34,6 +34,7 @@ def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Path,
     _reset_database_state()
 
     settings = load_settings()
+    settings.qvf_dir_path.mkdir(parents=True, exist_ok=True)
     init_engine(settings.database_url)
     create_all()
 

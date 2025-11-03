@@ -73,6 +73,7 @@ def main():
         """
         Função principal que executa o cadastro (seeding) no banco de dados.
         """
+        load_settings.cache_clear()
         settings = load_settings()
         init_engine(settings.database_url)
         session = get_session()

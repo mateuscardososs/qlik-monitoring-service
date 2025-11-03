@@ -8,6 +8,7 @@ from app.settings import load_settings
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+    load_settings.cache_clear()
     settings = load_settings()
 
     init_db(settings.database_url)

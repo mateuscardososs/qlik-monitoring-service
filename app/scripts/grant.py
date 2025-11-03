@@ -10,6 +10,7 @@ FILE_NAME = "Dashboard.qvf"
 
 
 def main() -> None:
+    load_settings.cache_clear()
     settings = load_settings()
     init_engine(settings.database_url)
     create_all()

@@ -23,6 +23,7 @@ SAMPLE_PERMISSIONS: Dict[str, Iterable[Tuple[str, str]]] = {
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    load_settings.cache_clear()
     settings = load_settings()
 
     init_engine(settings.database_url)
