@@ -1,22 +1,31 @@
 import requests
+import warnings
+from requests.packages.urllib3.exceptions import InsecureRequestWarning
 
-# Onde você guardou os certificados
-CERTS = r"C:\qlik-certificados"
+CERTS = r"certificados"
 
-# O servidor do Qlik de desenvolvimento
 url = "https://qlik.example.local:4242/qrs/about?xrfkey=ABCDEFG123456789"
 
 headers = {
     "x-qlik-xrfkey": "ABCDEFG123456789",
-    "hdr-usr": "TRF5\\REMOVIDO_QLIK_USER_ID",
+    "X-Qlik-User": "UserDirectory=TRF5;UserId=REMOVIDO_QLIK_USER_ID",
 }
 
-response = requests.get(
-    url,
-    headers=headers,
-    verify=f"{CERTS}\\root.pem",
-    cert=(f"{CERTS}\\client.pem", f"{CERTS}\\client_key.pem")
-)
+warnings.filterwarnings('ignore', category=InsecureRequestWarning)
 
-print("STATUS:", response.status_code)
-print("RESPOSTA:", response.text)
+try:
+    response = requests.get(
+        url,
+        headers=headers,
+        verify=False,
+        cert=(f"{CERTS}\\client.pem", f"{CERTS}\\client_key.pem")
+    )
+
+    print("STATUS:", response.status_code)
+    if response.status_code == 200:
+        print("RESPOSTA (Sucesso):", response.json())
+    else:
+        print("RESPOSTA (Erro):", response.text)
+
+except requests.exceptions.RequestException as e:
+    print(f"Erro ao fazer a requisição: {e}")
