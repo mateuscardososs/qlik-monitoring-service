@@ -11,3 +11,5 @@ pytest>=8.0.0,<9.0
 alembic
 pg8000
 croniter
+msal>=1.28.0
+httpx>=0.27.0

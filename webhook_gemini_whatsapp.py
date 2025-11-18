@@ -202,58 +202,91 @@ def _http_timeout(settings: Settings) -> httpx.Timeout:
     wait=wait_exponential(multiplier=1, min=2, max=10),
     retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError)),
 )
-async def call_gemini(prompt: str, context: Dict[str, Any], settings: Settings) -> str:
-    if not settings.gemini_api_key:
-        raise RuntimeError("GEMINI_API_KEY nao configurada")
+async def call_gemini(prompt: str, context: dict, settings: Settings) -> str | None:
+    """
+    Chama o Gemini e devolve o texto gerado.
+    - Usa context como dict (panel_id, panel_name, hash_prefix)
+    - Aceita finishReason=MAX_TOKENS como sucesso parcial
+    """
+    logger = logging.getLogger("webhook")
 
-    prompt = prompt[:6000]
+    log_extra = {
+        "panel_id": context.get("panel_id", "-"),
+        "panel_name": context.get("panel_name", "-"),
+        "hash_prefix": context.get("hash_prefix", "-"),
+    }
+
     url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{settings.gemini_model}:generateContent"
     )
+
     payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt}
+                ]
+            }
+        ],
         "generationConfig": {
-            "temperature": 0.2,
+            "temperature": 0.3,
             "topK": 40,
             "topP": 0.95,
-            "maxOutputTokens": 512,
+            "maxOutputTokens": 1024,  # pode aumentar se quiser
         },
     }
 
-    async with httpx.AsyncClient(timeout=_http_timeout(settings)) as client:
-        logger.info("Chamando Gemini", extra=context)
-        response = await client.post(url, json=payload)
-        response.raise_for_status()
-        data = response.json()
+    try:
+        async with httpx.AsyncClient(timeout=settings.http_timeout) as client:
+            response = await client.post(
+                url,
+                params={"key": settings.gemini_api_key},
+                json=payload,
+            )
+            response.raise_for_status()
+            data = response.json()
 
-    candidates = data.get("candidates")
-    if not isinstance(candidates, list) or not candidates:
-        raise RuntimeError("Resposta Gemini invalida: sem candidatos")
+        candidate = (data.get("candidates") or [{}])[0]
+        finish_reason = candidate.get("finishReason", "UNKNOWN")
 
-    first = candidates[0]
-    finish_reason = str(first.get("finishReason") or "").upper()
-    text = ""
-    content = first.get("content")
-    if isinstance(content, dict):
-        for part in content.get("parts", []):
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                text = part["text"].strip()
-                if text:
-                    break
+        content = candidate.get("content") or {}
+        parts = content.get("parts") or []
+        text = "".join(p.get("text", "") for p in parts).strip()
 
-    if not text:
-        if finish_reason == "STOP":
-            return ""
-        raise RuntimeError(f"Gemini retornou vazio (finishReason={finish_reason or 'desconhecido'})")
+        # Se não veio nada mesmo, aí sim consideramos falha
+        if not text:
+            logger.warning(
+                "Gemini retornou vazio (finishReason=%s)",
+                finish_reason,
+                extra=log_extra,
+            )
+            return None
 
-    if finish_reason == "MAX_TOKENS":
-        logger.warning("Gemini truncou resposta (MAX_TOKENS)", extra=context)
-        text = f"{text}\n\n[aviso: resposta truncada pelo modelo]"
-    elif finish_reason and finish_reason not in {"STOP"}:
-        logger.warning("Gemini finalizou com motivo %s", finish_reason, extra=context)
+        # MAX_TOKENS = texto cortado, mas usamos mesmo assim
+        if finish_reason not in ("STOP", "MAX_TOKENS"):
+            logger.warning(
+                "Gemini finalizou com motivo inesperado: %s (usando texto mesmo assim)",
+                finish_reason,
+                extra=log_extra,
+            )
 
-    return text
+        logger.info(
+            "Gemini respondeu com %d caracteres (finishReason=%s)",
+            len(text),
+            finish_reason,
+            extra=log_extra,
+        )
+        return text
+
+    except Exception as e:
+        logger.warning(
+            "Gemini falhou: %s",
+            str(e),
+            extra=log_extra,
+        )
+        return None
+
 
 
 # ----------------------------- WhatsApp -------------------------------- #

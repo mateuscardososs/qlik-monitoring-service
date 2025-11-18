@@ -8,30 +8,23 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import httpx
 from fastapi import FastAPI
-# Adiciona a importação 'select' que estava em falta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-# Importa database helpers
 from .database import create_all, get_session, init_engine
-# Importa funções Qlik
 from .qlik_client import CheckResult, check_one_qvf, calculate_sha256, compute_diff, extract_qvf_snapshot
-# Importa Repo
 from .repo import Repo
-# Importa Settings utilitários
 from .settings import PermissionLevel, Settings, load_settings
 
-# Nível de log personalizado para sucesso
 OK_LEVEL = logging.INFO + 5
 
 
 class MaskSecretsFilter(logging.Filter):
     """Filtro para ocultar valores sensíveis dos registos de log."""
-    # Instancia settings uma vez para obter os segredos iniciais
     def __init__(self, secrets_list: List[Optional[str]]) -> None:
         super().__init__()
-        self.secrets = [s for s in secrets_list if s] # Remove None ou vazios
+        self.secrets = [s for s in secrets_list if s] 
 
     def _mask(self, value: str) -> str:
         masked = value
@@ -68,7 +61,6 @@ class PlainFormatter(logging.Formatter):
     template = "%(asctime)s %(levelname)-8s %(name)-15s %(message)s [%(panel_id)s %(file_name)s %(hash_prefix)s]"
     def __init__(self) -> None: super().__init__(self.template, datefmt='%Y-%m-%d %H:%M:%S')
     def format(self, record: logging.LogRecord) -> str:
-        # Garante que campos contextuais existam para o formatador
         for field in ("panel_id", "file_name", "hash_prefix"):
              if not hasattr(record, field): setattr(record, field, '-')
         return super().format(record)
@@ -80,7 +72,6 @@ def _to_log_level(name: str) -> int:
     return mapping.get(name.upper(), logging.INFO)
 
 
-# Modificado para aceitar settings como argumento
 def configure_logging(settings: Settings) -> None:
     """Configura o logging estruturado para o serviço."""
     log_level = _to_log_level(settings.log_level)
@@ -93,11 +84,9 @@ def configure_logging(settings: Settings) -> None:
 
     handler.setFormatter(formatter)
     
-    # Obtem segredos do objeto settings passado
-    secrets_to_mask = [settings.scanner_token or ""] # Adicionar outros se necessário
+    secrets_to_mask = [settings.scanner_token or ""] 
     handler.addFilter(MaskSecretsFilter(secrets_to_mask))
 
-    # Adiciona filtro de contexto apenas para formato 'plain'
     if settings.log_format != "json":
         class ContextFilter(logging.Filter):
             def filter(self, record):
@@ -112,14 +101,13 @@ def configure_logging(settings: Settings) -> None:
     root.addHandler(handler)
 
     logging.addLevelName(OK_LEVEL, "OK")
-    # Reduz verbosidade
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 
 
-# Logger global inicializado
-logger = logging.getLogger("app.main") # Logger específico do módulo
+
+logger = logging.getLogger("app.main") 
 
 
 def _log_ok(message: str, *args: Any, **kwargs: Any) -> None:
@@ -129,7 +117,7 @@ def _list_qvf_files(directory: Path) -> List[Path]:
     """Lista ficheiros candidatos (nao .lock e nao diretórios)."""
     try:
         all_files = directory.glob("*")
-        # Filtra ficheiros que nao são diretórios e nao terminam em .lock
+        
         qvf_files = [f for f in all_files if f.is_file() and not f.name.lower().endswith(".lock")]
         logger.debug(f"Encontrados {len(qvf_files)} ficheiros candidatos em {directory}")
         return sorted(qvf_files)
@@ -137,7 +125,7 @@ def _list_qvf_files(directory: Path) -> List[Path]:
         logger.error(f"Não foi possível listar ficheiros em {directory}: {e}")
         return []
 
-# Função renomeada e busca emails
+
 def _get_authorized_contacts(
     session_factory: Callable[[], Session],
     panel_id: int,
@@ -147,7 +135,6 @@ def _get_authorized_contacts(
     session = session_factory()
     try:
         repo = Repo(session)
-        # Chama a função correta do repo
         return repo.get_authorized_contacts(panel_id, min_level)
     finally:
         session.close()
@@ -189,7 +176,7 @@ def _post_with_retry(url: str, token: str, payload: Dict[str, Any], timeout: htt
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=utf-8"}
     with httpx.Client(timeout=timeout) as client:
         response = client.post(url, json=payload, headers=headers)
-        # Lança exceção para retentativa apenas em erros 5xx
+        
         if response.status_code >= 500:
              response.raise_for_status()
         return response
@@ -200,27 +187,27 @@ def notify_webhook(settings: Settings, payload: Dict[str, Any], context: Dict[st
     if not settings.webhook_url: logger.warning("Webhook nao configurado", extra=context); return
     try:
         response = _post_with_retry(str(settings.webhook_url), settings.scanner_token, payload, _http_timeout(settings))
-        # Verifica se a resposta foi bem-sucedida (2xx)
+        
         if 200 <= response.status_code < 300:
             _log_ok(f"Webhook notificado com sucesso (Status: {response.status_code})", extra=context)
         else:
-            # Regista erros 4xx (ex: 401, 422) que nao causaram retentativa
+            
             error_context = {**context, "status_code": response.status_code, "webhook_response": response.text[:512]}
             logger.error(f"Webhook retornou erro HTTP {response.status_code} (sem retentativa)", extra=error_context)
 
-    # Erros que esgotaram as retentativas (5xx ou TransportError)
+    
     except httpx.HTTPStatusError as exc:
         error_context = {**context, "status_code": exc.response.status_code, "webhook_response": exc.response.text[:512]}
         logger.error(f"Webhook retornou erro HTTP {exc.response.status_code} após retentativas", extra=error_context)
     except httpx.TransportError as exc:
         logger.error(f"Falha de transporte ao chamar webhook após retentativas: {exc}", extra=context)
-    except Exception as exc: # Captura outros erros inesperados
+    except Exception as exc: 
         logger.error(f"Erro inesperado ao notificar webhook: {exc}", extra=context, exc_info=True)
 
 
 def _process_result(
     result: CheckResult,
-    settings: Settings, # Recebe settings
+    settings: Settings, 
     session_factory: Callable[[], Session],
 ) -> None:
     """Processa um CheckResult: regista o diff, busca contactos e notifica."""
@@ -228,24 +215,24 @@ def _process_result(
     if result.first_run: logger.info("Primeira captura registada", extra=context); return
     if result.skip_notification: logger.info("Sem diferenças relevantes", extra=context); return
     _log_diff_details(result)
-    # Usa a função correta
+    
     authorized_contacts = _get_authorized_contacts(session_factory, result.panel_id, settings.default_min_permission)
     logger.info(f"Encontrados {len(authorized_contacts)} contactos autorizados", extra=context)
     if not authorized_contacts:
         logger.warning(f"Nenhum contacto autorizado (>= {settings.default_min_permission.value}), notificação ignorada", extra=context)
         return
-    # Passa o objeto settings para a notificação
+    
     payload = _build_payload(result, authorized_contacts)
     notify_webhook(settings, payload, context)
 
 
 def run_all(settings: Settings, target_files: Optional[Iterable[Path]] = None) -> None:
     """Executa a varredura completa em todos os arquivos QVF."""
-    # Settings já são carregadas e passadas para esta função
+    
     
     try:
         session_factory: Callable[[], Session] = get_session
-        # Confirma que a DB está acessível
+        
         with session_factory() as s: s.execute(select(1))
     except Exception as e:
          logger.critical(f"Erro FATAL ao conectar à base de dados: {e}. Encerrando varredura.", exc_info=True)
@@ -305,12 +292,12 @@ def _bootstrap_settings() -> Settings:
     return settings
 
 
-# --- Ponto de Entrada para Execucao Unica ---
+
 def main(run_once: bool = False, target_files: Optional[List[Path]] = None) -> None:
     """Ponto de entrada principal via linha de comando."""
     try:
         settings = _bootstrap_settings()
-    except Exception as exc:  # pragma: no cover - falhas criticas de bootstrap
+    except Exception as exc:
         logging.basicConfig(level=logging.ERROR, format="%(asctime)s %(levelname)s %(message)s")
         logging.critical(f"Erro FATAL ao carregar configuracoes: {exc}. Encerrando.", exc_info=True)
         exit(1)
@@ -332,10 +319,8 @@ def create_app() -> FastAPI:
 
 
 if __name__ == "__main__":
-    # Permite execucao como script `python -m app.main`
     import argparse
     parser = argparse.ArgumentParser(description="Scanner de QVF (Execucao Unica).")
-    # Adiciona --run-once mas nao o usamos para mudar a logica, main sempre e run-once
     parser.add_argument('--run-once', action='store_true', help='Executa a varredura uma vez e sai (comportamento padrao).')
     args = parser.parse_args()
     
