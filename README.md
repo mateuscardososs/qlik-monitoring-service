@@ -58,7 +58,7 @@ Scripts uteis:
 - `PYTHONPATH=./src python -m utils.init_db`
 - `PYTHONPATH=./src python -m api.manage_permissions --panel-file Vendas.qvf --phone +5581999990012 --permission admin`
 - `PYTHONPATH=./src python -m qlik.tools.make_test_qvf --name Demo.qvf --update`
-- `PYTHONPATH=./src python -m email.send_email_only --to seu@email`
+- `PYTHONPATH=./src python -m mail_utils.send_email_only --to seu@email`
 
 ## Docker
 `docker-compose up --build` monta `QVF_HOST_PATH` em `/app/qvf` e usa volume `sqlite_data`. Ajuste `.env` para `QVF_DIR=/app/qvf` dentro do container. Dockerfiles ja exportam `PYTHONPATH=/app/src`.
