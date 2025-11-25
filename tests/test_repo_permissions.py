@@ -1,6 +1,6 @@
-﻿from app.database import get_session
-from app.repo import Repo
-from app.settings import PermissionLevel
+from configs.settings import PermissionLevel
+from utils.database import get_session
+from utils.repo import Repo
 
 
 def test_get_authorized_phones_filters_and_sorts(test_env):

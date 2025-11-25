@@ -6,8 +6,16 @@ import os
 from alembic import context
 from sqlalchemy import pool, create_engine
 
-from app.database import Base
-from app.settings import load_settings
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT.parent / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from utils.database import Base
+from configs.settings import load_settings
 
 settings = load_settings()
 

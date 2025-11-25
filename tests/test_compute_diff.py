@@ -1,4 +1,4 @@
-﻿from app.qlik_client import compute_diff
+from qlik.qlik_client import compute_diff
 
 
 def test_compute_diff_detects_added_removed_and_changed():

@@ -3,7 +3,7 @@
 import json
 import zipfile
 
-from app.qlik_client import extract_qvf_snapshot
+from qlik.qlik_client import extract_qvf_snapshot
 
 
 def _write_qvf(path, sales: int) -> None:

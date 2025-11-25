@@ -3,8 +3,8 @@
 import json
 import zipfile
 
-from app.database import get_session
-from app.qlik_client import check_one_qvf
+from utils.database import get_session
+from qlik.qlik_client import check_one_qvf
 
 
 def _write_qvf(path, sales: int) -> None:

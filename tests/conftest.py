@@ -5,12 +5,19 @@ from typing import Generator
 
 import pytest
 
-from app.database import create_all, init_engine
-from app.settings import load_settings
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from utils.database import create_all, init_engine
+from configs.settings import load_settings
 
 
 def _reset_database_state() -> None:
-    import app.database as db_module
+    import utils.database as db_module
 
     engine = getattr(db_module, "_engine", None)
     if engine is not None:

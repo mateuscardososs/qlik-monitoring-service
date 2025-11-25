@@ -93,6 +93,23 @@ def upgrade() -> None:
         sa.UniqueConstraint("panel_id"),
     )
 
+    # Cria a tabela panel_semantic_snapshots
+    op.create_table(
+        "panel_semantic_snapshots",
+        sa.Column("id", sa.Integer(), nullable=False),
+        sa.Column("panel_id", sa.Integer(), nullable=False),
+        sa.Column("data", sa.JSON(), nullable=False),
+        sa.Column(
+            "captured_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.ForeignKeyConstraint(["panel_id"], ["panels.id"]),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("panel_id"),
+    )
+
     # Cria a tabela contact_panel_permissions
     op.create_table('contact_panel_permissions',
         sa.Column('id', sa.Integer(), nullable=False),
@@ -108,6 +125,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     # Remove as tabelas na ordem inversa da criação para respeitar as chaves estrangeiras
+    op.drop_table('panel_semantic_snapshots')
     op.drop_table('contact_panel_permissions')
     op.drop_table('panel_snapshots')
     op.drop_table('panel_hashes')
