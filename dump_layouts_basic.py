@@ -103,9 +103,12 @@ def main():
         layout = layout_res["result"]["qLayout"]
 
         out_file = out_dir / f"layout_{obj_id}.json"
-        out_file.write_text(json.dumps(layout, indent=2, ensure_ascii=False))
+        data = json.dumps(layout, indent=2, ensure_ascii=False)
 
-        print(f"💾 Layout salvo em {out_file.resolve()}")
+# força UTF-8 na escrita
+        out_file.write_text(data, encoding="utf-8")
+        print(f"💾 Layout de {obj_id} salvo em: {out_file.resolve()}")
+
 
     ws.close()
     print("\n🔌 Conexão fechada.")
