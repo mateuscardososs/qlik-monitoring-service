@@ -12,6 +12,7 @@ from utils.database import (
     ContactPanelPermission,
     Panel,
     PanelHash,
+    PanelNotificationRule,
     PanelSemanticSnapshot,
     PanelSnapshot,
 )
@@ -135,6 +136,11 @@ class Repo:
         """Fecha a sessão subjacente se esta pertencer a esta instância do repositório."""
         if self.session:
             self.session.close()
+
+    def get_notification_rules(self) -> list[tuple[PanelNotificationRule, Panel]]:
+        """Lista as regras de notificação e seus painéis associados."""
+        stmt = select(PanelNotificationRule, Panel).join(Panel, PanelNotificationRule.panel_id == Panel.id)
+        return list(self.session.execute(stmt).all())
 
     def get_or_create_phone(self, phone_e164: str) -> Contact:
         """Garante a existência de um contacto identificado por telefone."""

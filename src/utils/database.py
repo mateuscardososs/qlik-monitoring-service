@@ -49,6 +49,12 @@ class Panel(Base):
         back_populates="panel",
         cascade="all, delete-orphan",
     )
+    notification_rule: Mapped["PanelNotificationRule"] = relationship(
+        "PanelNotificationRule",
+        back_populates="panel",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
 
 
 class PanelHash(Base):
@@ -134,6 +140,20 @@ class ContactPanelPermission(Base):
 
     contact: Mapped[Contact] = relationship(back_populates="permissions")
     panel: Mapped[Panel] = relationship(back_populates="permissions")
+
+
+class PanelNotificationRule(Base):
+    """Defines how often a panel should be notified, independent of diffs."""
+
+    __tablename__ = "panel_notification_rules"
+    __table_args__ = (UniqueConstraint("panel_id", name="uq_panel_notification_rule"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id"), nullable=False)
+    frequency: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    panel: Mapped[Panel] = relationship(back_populates="notification_rule")
 
 
 _engine: Engine | None = None

@@ -6,16 +6,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-import httpx
 from fastapi import FastAPI
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from configs.settings import PermissionLevel, Settings, load_settings
 from utils.database import create_all, get_session, init_engine
 from utils.repo import Repo
 from qlik.engine_client import QlikEngineClient
+from qlik.notification_service import NotificationService, WebhookNotificationService
 from qlik.qlik_client import (
     CheckResult,
     calculate_sha256,
@@ -183,51 +182,12 @@ def _build_payload(
     }
 
 
-def _http_timeout(settings: Settings) -> httpx.Timeout:
-    """Cria um objeto de timeout para chamadas HTTP."""
-    return httpx.Timeout(settings.http_timeout)
-
-
-@retry( stop=stop_after_attempt(5), wait=wait_exponential(multiplier=0.5, min=1, max=30), retry=retry_if_exception_type((httpx.TransportError, httpx.HTTPStatusError)))
-def _post_with_retry(url: str, token: str, payload: Dict[str, Any], timeout: httpx.Timeout) -> httpx.Response:
-    """Faz um POST com retentativas em caso de falha."""
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=utf-8"}
-    with httpx.Client(timeout=timeout) as client:
-        response = client.post(url, json=payload, headers=headers)
-        
-        if response.status_code >= 500:
-             response.raise_for_status()
-        return response
-
-
-def notify_webhook(settings: Settings, payload: Dict[str, Any], context: Dict[str, Any]) -> None:
-    """Notifica o webhook com o payload de uma alteração."""
-    if not settings.webhook_url: logger.warning("Webhook nao configurado", extra=context); return
-    try:
-        response = _post_with_retry(str(settings.webhook_url), settings.scanner_token, payload, _http_timeout(settings))
-        
-        if 200 <= response.status_code < 300:
-            _log_ok(f"Webhook notificado com sucesso (Status: {response.status_code})", extra=context)
-        else:
-            
-            error_context = {**context, "status_code": response.status_code, "webhook_response": response.text[:512]}
-            logger.error(f"Webhook retornou erro HTTP {response.status_code} (sem retentativa)", extra=error_context)
-
-    
-    except httpx.HTTPStatusError as exc:
-        error_context = {**context, "status_code": exc.response.status_code, "webhook_response": exc.response.text[:512]}
-        logger.error(f"Webhook retornou erro HTTP {exc.response.status_code} após retentativas", extra=error_context)
-    except httpx.TransportError as exc:
-        logger.error(f"Falha de transporte ao chamar webhook após retentativas: {exc}", extra=context)
-    except Exception as exc: 
-        logger.error(f"Erro inesperado ao notificar webhook: {exc}", extra=context, exc_info=True)
-
-
 def _process_result(
     result: CheckResult,
     settings: Settings, 
     session_factory: Callable[[], Session],
     engine_client: Optional[QlikEngineClient],
+    notification_service: NotificationService,
 ) -> None:
     """Processa um CheckResult: regista o diff, busca contactos e notifica."""
     context = {"panel_id": result.panel_id, "file_name": result.file_name, "hash_prefix": result.sha256[:7]}
@@ -260,10 +220,20 @@ def _process_result(
             sem_session.close()
 
     payload = _build_payload(result, authorized_contacts, semantic_snapshot, semantic_diff)
-    notify_webhook(settings, payload, context)
+    notification_service.send_on_change(
+        {"id": result.panel_id, "name": result.panel_name, "file_name": result.file_name, "hash": result.sha256},
+        result.diff,
+        payload=payload,
+        context=context,
+    )
 
 
-def run_all(settings: Settings, target_files: Optional[Iterable[Path]] = None, engine_client: Optional[QlikEngineClient] = None) -> None:
+def run_all(
+    settings: Settings,
+    target_files: Optional[Iterable[Path]] = None,
+    engine_client: Optional[QlikEngineClient] = None,
+    notification_service: Optional[NotificationService] = None,
+) -> None:
     """Executa a varredura completa em todos os arquivos QVF."""
     
     
@@ -288,6 +258,8 @@ def run_all(settings: Settings, target_files: Optional[Iterable[Path]] = None, e
     processed_count = 0
     changed_count = 0
 
+    service = notification_service or WebhookNotificationService(settings)
+
     for path in files:
         context = {"panel_id": "-", "file_name": path.name, "hash_prefix": "-"}
         logger.info(f"Processando ficheiro: {path.name}", extra=context)
@@ -303,7 +275,7 @@ def run_all(settings: Settings, target_files: Optional[Iterable[Path]] = None, e
             continue
         else:
              changed_count +=1
-             _process_result(result, settings, session_factory, engine_client)
+             _process_result(result, settings, session_factory, engine_client, service)
 
     logger.info(f"Varredura concluída. Processados: {processed_count}, Alterados: {changed_count}", extra={"panel_id": "-", "file_name": str(qvf_dir), "hash_prefix": "-"})
 

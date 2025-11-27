@@ -6,8 +6,10 @@ from pathlib import Path
 
 from configs.settings import Settings, load_settings
 from qlik.engine_client import QlikEngineClient
+from qlik.notification_service import WebhookNotificationService
 from qlik.scanner import configure_logging, run_all
-from utils.database import init_engine
+from qlik.scheduler import run_scheduled_notifications
+from utils.database import create_all, get_session, init_engine
 
 logger = logging.getLogger("watch_qvf")
 
@@ -18,10 +20,13 @@ try:
     configure_logging(settings)
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
     engine_client = QlikEngineClient(settings)
+    notification_service = WebhookNotificationService(settings)
     TARGET_DIR = settings.resolve_qvf_dir()
     POLL_INTERVAL = settings.poll_interval
     WATCH_MODE = settings.watch_mode
     init_engine(settings.database_url)
+    if settings.environment.lower() != "prod":
+        create_all()
     logger.info(
         f"Configuracao carregada. Modo: {WATCH_MODE}, Intervalo: {POLL_INTERVAL}s, Diretorio: {TARGET_DIR}"
     )
@@ -47,7 +52,18 @@ def _watch_with_watchdog(target_dir: Path) -> None:
                 return
             logger.info(f"Watchdog detectou modificacao: {event.src_path}")
             try:
-                run_all(settings=settings, target_files=[Path(event.src_path)], engine_client=engine_client)
+                run_all(
+                    settings=settings,
+                    target_files=[Path(event.src_path)],
+                    engine_client=engine_client,
+                    notification_service=notification_service,
+                )
+                run_scheduled_notifications(
+                    settings=settings,
+                    session_factory=get_session,
+                    engine_client=engine_client,
+                    notification_service=notification_service,
+                )
             except Exception as e:
                 logger.error(f"Erro ao processar evento (on_modified) para {event.src_path}: {e}", exc_info=True)
 
@@ -58,7 +74,18 @@ def _watch_with_watchdog(target_dir: Path) -> None:
                 return
             logger.info(f"Watchdog detectou criacao: {event.src_path}")
             try:
-                run_all(settings=settings, target_files=[Path(event.src_path)], engine_client=engine_client)
+                run_all(
+                    settings=settings,
+                    target_files=[Path(event.src_path)],
+                    engine_client=engine_client,
+                    notification_service=notification_service,
+                )
+                run_scheduled_notifications(
+                    settings=settings,
+                    session_factory=get_session,
+                    engine_client=engine_client,
+                    notification_service=notification_service,
+                )
             except Exception as e:
                 logger.error(f"Erro ao processar evento (on_created) para {event.src_path}: {e}", exc_info=True)
 
@@ -83,7 +110,17 @@ def _watch_with_polling(target_dir: Path, interval: int) -> None:
         while True:
             logger.info("Polling: executando varredura completa...")
             try:
-                run_all(settings=settings, engine_client=engine_client)
+                run_all(
+                    settings=settings,
+                    engine_client=engine_client,
+                    notification_service=notification_service,
+                )
+                run_scheduled_notifications(
+                    settings=settings,
+                    session_factory=get_session,
+                    engine_client=engine_client,
+                    notification_service=notification_service,
+                )
             except Exception as e:
                 logger.error(f"Erro durante o ciclo de polling: {e}", exc_info=True)
             logger.info(f"Polling: aguardando {interval} segundos...")

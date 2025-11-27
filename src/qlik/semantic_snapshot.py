@@ -32,9 +32,13 @@ def capture_semantic_snapshot(panel_id: int, engine_client: QlikEngineClient) ->
     snapshot: Dict[str, Any] = {}
 
     # Conecta uma vez por captura
-    ws = engine_client._connect(app_id)  # noqa: SLF001
     try:
-        doc_handle = engine_client.open_doc(ws, app_id)
+        engine_client.open_doc(app_id)
+    except Exception as exc:  # pragma: no cover - integrações externas
+        logger.warning("Falha ao abrir app %s: %s", app_id, exc)
+        return {}
+
+    try:
         for entry in objects:
             name = entry.get("name") or entry.get("id") or entry.get("expression")
             typ = (entry.get("type") or "").lower()
@@ -43,15 +47,15 @@ def capture_semantic_snapshot(panel_id: int, engine_client: QlikEngineClient) ->
 
             try:
                 if typ == "expression":
-                    val = engine_client.evaluate_expression(ws, doc_handle, entry["expression"])
+                    val = engine_client.evaluate_expression(entry["expression"])
                     snapshot[name] = {"type": "expression", "value": val}
                 elif typ == "kpi":
                     if entry.get("expression"):
-                        val = engine_client.evaluate_expression(ws, doc_handle, entry["expression"])
+                        val = engine_client.evaluate_expression(entry["expression"])
                         snapshot[name] = {"type": "kpi", "value": val}
                     elif entry.get("id"):
-                        obj_handle = engine_client.get_object(ws, doc_handle, entry["id"])
-                        layout = engine_client.get_layout(ws, obj_handle)
+                        obj_handle = engine_client.get_object(entry["id"])
+                        layout = engine_client.get_layout(obj_handle)
                         snapshot[name] = {"type": "kpi_layout", "layout": layout}
                 elif typ == "hypercube":
                     df = engine_client.extract_hypercube(app_id, entry["id"])
@@ -59,9 +63,6 @@ def capture_semantic_snapshot(panel_id: int, engine_client: QlikEngineClient) ->
             except Exception as exc:  # pragma: no cover - integrações externas
                 logger.warning("Falha ao capturar %s (%s): %s", name, typ, exc)
     finally:
-        try:
-            ws.close()
-        except Exception:
-            pass
+        engine_client.close()
 
     return snapshot

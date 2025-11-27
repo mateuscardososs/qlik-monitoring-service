@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from configs.settings import Settings, get_settings, load_settings
+from qlik.notification_service import WebhookNotificationService
 
 
 # ----------------------------- Logging --------------------------------- #
@@ -513,6 +514,13 @@ async def send_email_notification(
 @app.get("/health", include_in_schema=False)
 async def health() -> Dict[str, str]:
     return {"status": "ok"}
+
+
+@app.post("/test-notification", include_in_schema=False)
+async def test_notification(settings: Settings = Depends(get_settings)) -> Dict[str, str]:
+    service = WebhookNotificationService(settings)
+    service.send_test("Mensagem de teste do sistema")
+    return {"status": "sent"}
 
 
 @app.post("/enviar", summary="Recebe notificacao e dispara mensagens")
