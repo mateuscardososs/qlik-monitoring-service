@@ -68,7 +68,7 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
     if not zipfile.is_zipfile(path):
         st = os.stat(path)
         pseudo_item = {
-            "filename": "__QVF_FILE__", 
+            "filename": "__QVF_FILE__",
             "file_size": st.st_size,
             "compressed_size": st.st_size,
             

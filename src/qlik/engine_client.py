@@ -3,286 +3,550 @@ from __future__ import annotations
 import json
 import logging
 import ssl
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import pandas as pd
 import websocket
 
-from configs.settings import Settings
+from ..configs.settings import Settings
 
-logger = logging.getLogger("qlik.engine_client")
-
-
-class QlikEngineError(RuntimeError):
-    """Erro ao interagir com o Qlik Engine API."""
-
-
-@dataclass
-class QlikConnectionParams:
-    host: str
-    port: int
-    xrfkey: str
-    user_directory: str
-    user_id: str
-    client_cert: Path
-    client_key: Path
-    root_cert: Optional[Path]
-    verify_cert: bool
+logger = logging.getLogger(__name__)
 
 
 class QlikEngineClient:
-    """Cliente leve para QIX Engine via WebSocket."""
+    """
+    Cliente WebSocket para interagir com o Qlik Sense Associative Engine (QIX)
+    usando autenticação via certificado. Implementa conexão global e por documento.
+    """
 
-    def __init__(self, settings: Settings, wire_logging: bool = False) -> None:
-        if not settings.qlik_host:
-            raise ValueError("QLIK_HOST must be configured")
-        if not settings.qlik_client_cert or not settings.qlik_client_key:
-            raise ValueError("QLIK_CLIENT_CERT and QLIK_CLIENT_KEY must be configured")
+    settings: Settings
+    wire_logging: bool
 
-        user_dir = (settings.qlik_user_directory or "").strip()
-        user_id = (settings.qlik_user_id or "").strip()
-        if not user_dir or not user_id:
-            raise ValueError("QLIK_USER_DIRECTORY and QLIK_USER_ID must be configured")
+    _ws: Optional[websocket.WebSocket] = None
+    _doc_handle: Optional[int] = None
+    _request_id_counter: int = 1
 
-        self.params = QlikConnectionParams(
-            host=settings.qlik_host,
-            port=int(settings.qlik_port or 4747),
-            xrfkey=settings.qlik_xrfkey or "ABCDEFG123456789",
-            user_directory=user_dir,
-            user_id=user_id,
-            client_cert=Path(settings.qlik_client_cert),
-            client_key=Path(settings.qlik_client_key),
-            root_cert=Path(settings.qlik_root_cert) if settings.qlik_root_cert else None,
-            verify_cert=bool(settings.qlik_verify_cert),
+    def __init__(self, settings: Settings, wire_logging: bool = False):
+        self.settings = settings
+        self.wire_logging = wire_logging
+
+        # 1. VALIDAÇÃO DE PRÉ-REQUISITOS (Certificados)
+        self._validate_certificate_paths()
+
+        # 2. Conecta ao Endpoint Global imediatamente (para poder usar GetDocList)
+        self._ws = self._connect(app_id=None)
+
+    # --- Métodos Privados de Conexão e Validação ---
+
+    def _validate_certificate_paths(self):
+        """Verifica se os arquivos de certificado e chave existem no disco."""
+        cert_path = self.settings.qlik_client_cert
+        key_path = self.settings.qlik_client_key
+        root_path = self.settings.qlik_root_cert
+
+        for name, path in [("Client Cert", cert_path), ("Client Key", key_path)]:
+            if not path or not Path(path).is_file():
+                raise FileNotFoundError(
+                    f"Caminho do certificado obrigatório não encontrado ou vazio: {name} ({path}). "
+                    "Verifique QLIK_CLIENT_CERT e QLIK_CLIENT_KEY no .env (use caminhos absolutos)."
+                )
+
+        if self.settings.qlik_verify_cert and (not root_path or not Path(root_path).is_file()):
+            raise FileNotFoundError(
+                f"Verificação de certificado ativa (QLIK_VERIFY_CERT=True), mas "
+                f"ROOT CERT não encontrado ou vazio: {root_path}."
+            )
+
+    def _build_ssl_context(self) -> Dict[str, Any]:
+        """Cria o contexto SSL para a conexão WebSocket."""
+        if not self.settings.qlik_host or self.settings.qlik_host == "localhost":
+            return {}
+
+        ssl_ctx = ssl.create_default_context(
+            ssl.Purpose.SERVER_AUTH,
+            cafile=self.settings.qlik_root_cert if self.settings.qlik_verify_cert else None,
         )
-        self._validate_cert_files()
-        self._request_id = 0
-        self._ws: Optional[websocket.WebSocket] = None
-        self._doc_handle: Optional[int] = None
-        self._current_app_id: Optional[str] = None
-        if wire_logging:
-            websocket.enableTrace(True)
 
-    # --- helpers ---------------------------------------------------------
-    def _validate_cert_files(self) -> None:
-        if not self.params.client_cert.is_file():
-            raise FileNotFoundError(f"QLIK_CLIENT_CERT not found: {self.params.client_cert}")
-        if not self.params.client_key.is_file():
-            raise FileNotFoundError(f"QLIK_CLIENT_KEY not found: {self.params.client_key}")
-        if self.params.verify_cert:
-            if not self.params.root_cert:
-                raise ValueError("QLIK_ROOT_CERT must be configured when QLIK_VERIFY_CERT is True")
-            if not self.params.root_cert.is_file():
-                raise FileNotFoundError(f"QLIK_ROOT_CERT not found: {self.params.root_cert}")
+        ssl_ctx.load_cert_chain(
+            certfile=self.settings.qlik_client_cert,
+            keyfile=self.settings.qlik_client_key,
+        )
 
-    def _headers(self) -> Dict[str, str]:
-        return {
-            "X-Qlik-User": f"UserDirectory={self.params.user_directory};UserId={self.params.user_id}",
-            "X-Qlik-Xrfkey": self.params.xrfkey,
-        }
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_REQUIRED if self.settings.qlik_verify_cert else ssl.CERT_NONE
 
-    def _build_ssl_context(self) -> ssl.SSLContext:
-        if self.params.verify_cert and self.params.root_cert:
-            ctx = ssl.create_default_context(cafile=str(self.params.root_cert))
-        elif self.params.verify_cert:
-            ctx = ssl.create_default_context()
-        else:
-            ctx = ssl._create_unverified_context()
-        ctx.load_cert_chain(certfile=str(self.params.client_cert), keyfile=str(self.params.client_key))
-        return ctx
+        return {"context": ssl_ctx}
 
-    def _build_ws_url(self, app_id: Optional[str]) -> str:
-        target = "engine" if app_id is None else app_id
-        return f"wss://{self.params.host}:{self.params.port}/app/{target}?xrfkey={self.params.xrfkey}"
+    def _build_url(self, app_id: Optional[str] = None) -> str:
+        """Constrói a URL wss:// para o endpoint Global (app/engine) ou Documento."""
+        endpoint = f"app/{app_id}" if app_id else "app/engine"
+        protocol = "wss" if self.settings.qlik_port == 4747 else "ws"
 
-    def _connect(self, app_id: Optional[str]) -> websocket.WebSocket:
-        if app_id is not None and not str(app_id).strip():
-            raise ValueError("app_id must be a non-empty string when opening a document")
-        wss = self._build_ws_url(app_id)
+        return (
+            f"{protocol}://{self.settings.qlik_host}:{self.settings.qlik_port}/"
+            f"{endpoint}?xrfkey={self.settings.qlik_xrfkey}"
+        )
+
+    def _build_headers(self) -> Dict[str, str]:
+        """Constrói o cabeçalho X-Qlik-User para autenticação baseada em certificado."""
+        if self.settings.qlik_user_directory and self.settings.qlik_user_id:
+            return {
+                "X-Qlik-User": (
+                    f"UserDirectory={self.settings.qlik_user_directory};"
+                    f"UserId={self.settings.qlik_user_id}"
+                )
+            }
+        return {}
+
+    def _connect(self, app_id: Optional[str] = None) -> websocket.WebSocket:
+        """Estabelece a conexão WebSocket com o endpoint especificado."""
+        url = self._build_url(app_id)
+        ssl_opts = self._build_ssl_context()
+        headers = self._build_headers()
+
+        logger.info(f"Tentando conectar a: {url}")
+
         try:
             ws = websocket.create_connection(
-                wss, header=self._headers(), sslopt={"context": self._build_ssl_context()}
+                url,
+                header=headers,
+                sslopt=ssl_opts,
+                enable_multithread=True,
+                enable_terminate=True,
+                skip_utf8_validation=True,
             )
-            ws.recv()  # mensagem inicial
+            logger.info("Conexão WebSocket estabelecida.")
             return ws
-        except Exception as exc:  # pragma: no cover - dependência externa
-            raise QlikEngineError(f"Falha ao conectar ao Qlik Engine: {exc}") from exc
+        except Exception as e:
+            logger.error(f"Falha na conexão WebSocket com Qlik Engine: {e}")
+            raise ConnectionError(f"Falha ao conectar ao Qlik Engine: {e}") from e
 
-    def _send(self, ws: websocket.WebSocket, method: str, handle: int, params: Optional[Dict[str, Any]] = None) -> int:
-        self._request_id += 1
-        payload = {"jsonrpc": "2.0", "id": self._request_id, "method": method, "handle": handle, "params": params or {}}
-        ws.send(json.dumps(payload))
-        return self._request_id
+    def _send(self, method: str, handle: int, params: Union[List[Any], Dict[str, Any]]) -> int:
+        """Envia uma requisição JSON-RPC e retorna o ID da requisição."""
+        req_id = self._request_id_counter
+        request: Dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "handle": handle,
+            "params": params,
+        }
 
-    def _recv(self, ws: websocket.WebSocket) -> Dict[str, Any]:
-        data = ws.recv()
-        return json.loads(data)
+        if self._ws is None:
+            raise ConnectionError("O cliente não está conectado ao WebSocket.")
 
-    def _open_doc_rpc(self, ws: websocket.WebSocket, app_id: str) -> int:
-        self._send(ws, "OpenDoc", -1, {"qDocName": app_id})
-        res = self._recv(ws)
-        if res.get("error"):
-            raise QlikEngineError(f"OpenDoc falhou: {res.get('error')}")
-        handle = res.get("result", {}).get("qReturn", {}).get("qHandle")
-        if handle is None:
-            raise QlikEngineError(f"OpenDoc falhou: {res}")
-        return int(handle)
+        json_request = json.dumps(request)
+        if self.wire_logging:
+            logger.debug(f"--> SENT ({req_id}): {json_request}")
 
-    def _set_active_session(self, ws: websocket.WebSocket, doc_handle: int, app_id: str) -> None:
-        if self._ws and self._ws is not ws:
-            try:
-                self._ws.close()
-            except Exception:
-                pass
-        self._ws = ws
-        self._doc_handle = doc_handle
-        self._current_app_id = app_id
+        self._ws.send(json_request)
+        self._request_id_counter += 1
+        return req_id
 
-    def _resolve_session(
-        self, ws: Optional[websocket.WebSocket] = None, doc_handle: Optional[int] = None
-    ) -> tuple[websocket.WebSocket, int]:
-        resolved_ws = ws or self._ws
-        resolved_handle = doc_handle if doc_handle is not None else self._doc_handle
-        if resolved_ws is None or resolved_handle is None:
-            raise QlikEngineError("Nenhum documento aberto. Chame open_doc primeiro ou forneça ws/doc_handle.")
-        return resolved_ws, resolved_handle
+    def _recv(self, expected_id: int) -> Dict[str, Any]:
+        """Recebe e processa a resposta JSON-RPC."""
+        if self._ws is None:
+            raise ConnectionError("O cliente não está conectado ao WebSocket.")
 
-    def _resolve_ws(self, ws: Optional[websocket.WebSocket] = None) -> websocket.WebSocket:
-        resolved_ws = ws or self._ws
-        if resolved_ws is None:
-            raise QlikEngineError("Nenhuma conexão ativa. Chame open_doc primeiro ou forneça um websocket.")
-        return resolved_ws
+        while True:
+            response_data = self._ws.recv()
+            if self.wire_logging:
+                logger.debug(f"<-- RECV: {response_data}")
 
-    def close(self) -> None:
-        if self._ws:
-            try:
-                self._ws.close()
-            except Exception:
-                pass
-        self._ws = None
-        self._doc_handle = None
-        self._current_app_id = None
+            response = json.loads(response_data)
 
-    # --- API -------------------------------------------------------------
-    def get_app_list(self) -> list[Dict[str, Any]]:
-        ws = self._connect(app_id=None)
-        try:
-            self._send(ws, "GetDocList", -1, {})
-            res = self._recv(ws)
-            if res.get("error"):
-                raise QlikEngineError(f"GetDocList falhou: {res.get('error')}")
-            docs = res.get("result", {}).get("qDocList")
-            if docs is None:
-                raise QlikEngineError(f"GetDocList retornou payload inesperado: {res}")
-            return [{"qDocId": doc.get("qDocId"), "qTitle": doc.get("qTitle")} for doc in docs]
-        finally:
-            try:
-                ws.close()
-            except Exception:
-                pass
+            # Resposta de RPC (tem id)
+            if "id" in response:
+                resp_id = response.get("id")
 
-    def open_doc(self, app_id: str) -> int:
-        if not app_id or not str(app_id).strip():
-            raise ValueError("app_id deve ser fornecido para abrir um documento")
-        ws = self._connect(app_id)
-        try:
-            doc_handle = self._open_doc_rpc(ws, app_id)
-        except Exception:
-            try:
-                ws.close()
-            except Exception:
-                pass
-            raise
-        self._set_active_session(ws, doc_handle, app_id)
-        return doc_handle
+                if "error" in response:
+                    raise RuntimeError(
+                        f"Erro do Qlik Engine (ID {resp_id}): {response['error']}"
+                    )
 
-    def get_object(
+                if resp_id != expected_id:
+                    logger.warning(
+                        f"ID da resposta inesperado. Esperado: {expected_id}, Recebido: {resp_id}"
+                    )
+                    raise RuntimeError(
+                        "Falha ao receber a resposta esperada do Qlik Engine."
+                    )
+
+                return response
+
+            # Notificações sem id
+            if response.get("change") or response.get("method") in ["OnConnected", "OnTrafficControl"]:
+                logger.debug(
+                    "Mensagem de estado/controle recebida (sem ID). Ignorando e aguardando próxima..."
+                )
+                continue
+
+            logger.warning(f"Mensagem desconhecida recebida do Qlik Engine: {response}")
+            continue
+
+    def rpc(
         self,
-        object_id: str,
-        *,
-        doc_handle: Optional[int] = None,
-        ws: Optional[websocket.WebSocket] = None,
-    ) -> int:
-        if not object_id or not str(object_id).strip():
-            raise ValueError("object_id deve ser fornecido")
-        ws, resolved_handle = self._resolve_session(ws, doc_handle)
-        self._send(ws, "GetObject", resolved_handle, {"qId": object_id})
-        res = self._recv(ws)
-        if res.get("error"):
-            raise QlikEngineError(f"GetObject falhou: {res.get('error')}")
-        handle = res.get("result", {}).get("qReturn", {}).get("qHandle")
-        if handle is None:
-            raise QlikEngineError(f"GetObject falhou: {res}")
-        return int(handle)
-
-    def get_layout(self, object_handle: int, *, ws: Optional[websocket.WebSocket] = None) -> Dict[str, Any]:
-        ws = self._resolve_ws(ws)
-        self._send(ws, "GetLayout", object_handle, {})
-        res = self._recv(ws)
-        if res.get("error"):
-            raise QlikEngineError(f"GetLayout falhou: {res.get('error')}")
-        layout = res.get("result", {}).get("qLayout")
-        if layout is None:
-            raise QlikEngineError(f"GetLayout falhou: {res}")
-        return layout
-
-    def evaluate_expression(
-        self,
-        expression: str,
-        *,
-        doc_handle: Optional[int] = None,
-        ws: Optional[websocket.WebSocket] = None,
+        method: str,
+        params: Union[List[Any], Dict[str, Any]],
+        handle: Optional[int] = None,
     ) -> Dict[str, Any]:
-        if not expression or not str(expression).strip():
-            raise ValueError("expression deve ser fornecido")
-        ws, resolved_handle = self._resolve_session(ws, doc_handle)
-        self._send(ws, "EvaluateEx", resolved_handle, {"qExpression": expression})
-        res = self._recv(ws)
-        if res.get("error"):
-            raise QlikEngineError(f"EvaluateEx falhou: {res.get('error')}")
-        value = res.get("result", {}).get("qValue")
-        if value is None:
-            raise QlikEngineError(f"EvaluateEx falhou: {res}")
+        """
+        Executa uma chamada RPC completa (send + recv).
+        Usa o handle do documento se nenhum for especificado.
+        """
+        target_handle = handle if handle is not None else self._doc_handle
+
+        if target_handle is None:
+            target_handle = -1
+            if method not in ["GetDocList", "OpenDoc", "EngineVersion"]:
+                raise ValueError(
+                    "Nenhum handle especificado e nenhum documento aberto. Chame open_doc primeiro."
+                )
+
+        req_id = self._send(method, target_handle, params)
+        return self._recv(req_id)
+
+    # --- Métodos Públicos ---
+
+    def get_app_list(self) -> pd.DataFrame:
+        """Chama GetDocList para retornar a lista de Apps acessíveis."""
+        response = self.rpc("GetDocList", params=[], handle=-1)
+        doc_list = response.get("result", {}).get("qDocList", [])
+
+        if not doc_list:
+            return pd.DataFrame(columns=["qDocId", "qTitle"])
+
+        records = [{"qDocId": doc["qDocId"], "qTitle": doc["qTitle"]} for doc in doc_list]
+        return pd.DataFrame(records)
+
+    def open_doc(self, app_id: str):
+        """Abre um documento específico e salva o handle interno."""
+        if self._doc_handle is not None:
+            logger.warning(
+                f"Documento já aberto com handle {self._doc_handle}. Fechando antes de abrir novo."
+            )
+            self.close()
+            self._ws = self._connect(app_id=None)  # Reabre conexão global
+
+        response = self.rpc("OpenDoc", params=[app_id], handle=-1)
+        q_return = response.get("result", {}).get("qReturn")
+
+        if q_return and "qHandle" in q_return:
+            self._doc_handle = q_return["qHandle"]
+            logger.info(f"Documento '{app_id}' aberto. Handle: {self._doc_handle}")
+        else:
+            error_details = response.get("error", {}).get("message", "Desconhecido")
+            raise RuntimeError(
+                f"Não foi possível abrir o documento com ID: {app_id}. Erro: {error_details}"
+            )
+
+    def evaluate_ex(self, expression: str) -> Any:
+        """Chama EvaluateEx no handle do documento e retorna o valor da expressão."""
+        if self._doc_handle is None:
+            raise ConnectionError("Nenhum documento aberto. Chame open_doc primeiro.")
+
+        response = self.rpc(
+            method="EvaluateEx",
+            params={"qExpression": expression},
+            handle=self._doc_handle,
+        )
+
+        q_value = response.get("result", {}).get("qValue")
+        if q_value is None:
+            return None
+
+        if q_value.get("qIsNumeric"):
+            return q_value.get("qNumber")
+        return q_value.get("qText")
+
+    def get_layout(self) -> Dict[str, Any]:
+        """Obtém o layout do app (GetAppLayout)."""
+        if self._doc_handle is None:
+            raise ConnectionError("Nenhum documento aberto. Chame open_doc primeiro.")
+
+        response = self.rpc("GetAppLayout", params={}, handle=self._doc_handle)
+        return response.get("result", {}).get("qLayout", {})
+
+    def get_sheets(self) -> List[Dict[str, Any]]:
+        """
+        Retorna a lista de sheets do app atual:
+        [
+          { "id": "sheetId", "title": "Nome da Sheet" },
+          ...
+        ]
+        """
+        if self._doc_handle is None:
+            raise ConnectionError("Nenhum documento aberto. Chame open_doc primeiro.")
+
+        response = self.rpc(
+            method="GetObjects",
+            params={
+                "qOptions": {
+                    "qTypes": ["sheet"],
+                    "qIncludeSessionObjects": False,
+                    "qData": {"title": "/qMetaDef/title"},
+                }
+            },
+            handle=self._doc_handle,
+        )
+
+        q_list = response.get("result", {}).get("qList", {})
+        items = q_list.get("qItems", [])
+
+        sheets: List[Dict[str, Any]] = []
+        for it in items:
+            sheets.append(
+                {
+                    "id": it.get("qInfo", {}).get("qId"),
+                    "title": it.get("qMetaDef", {}).get("title"),
+                }
+            )
+        return sheets
+
+    # ---------- Helpers de objeto (handle / layout / properties) ----------
+
+    def get_object_handle(self, object_id: str) -> int:
+        """
+        Retorna o handle de um objeto (ex: KPI, gráfico, advanced-kpi) a partir do qId.
+        """
+        if self._doc_handle is None:
+            raise ConnectionError("Nenhum documento aberto. Chame open_doc primeiro.")
+
+        resp_obj = self.rpc(
+            method="GetObject",
+            params={"qId": object_id},
+            handle=self._doc_handle,
+        )
+
+        q_return = resp_obj.get("result", {}).get("qReturn", {})
+        obj_handle = q_return.get("qHandle")
+
+        if obj_handle is None:
+            raise RuntimeError(f"Não foi possível obter handle para o objeto {object_id}")
+
+        return obj_handle
+
+    def get_object_layout(self, object_id: str) -> Dict[str, Any]:
+        """
+        Retorna o layout de um objeto (KPI, gráfico, tabela, etc.) pelo qId.
+        Usa GetObject -> qHandle -> GetLayout.
+        """
+        obj_handle = self.get_object_handle(object_id)
+
+        resp_layout = self.rpc(
+            method="GetLayout",
+            params=[],
+            handle=obj_handle,
+        )
+        return resp_layout.get("result", {}).get("qLayout", {})
+
+    def get_object_properties(self, object_id: str) -> Dict[str, Any]:
+        """
+        Retorna as propriedades (qProp) de um objeto.
+        Importante para pegar qHyperCubeDef e, consequentemente, as EXPRESSÕES.
+        """
+        obj_handle = self.get_object_handle(object_id)
+
+        resp_prop = self.rpc(
+            method="GetProperties",
+            params={},
+            handle=obj_handle,
+        )
+
+        return resp_prop.get("result", {}).get("qProp", {})
+
+    # ---------- Helpers de MEASURE (master measures da biblioteca) ----------
+
+    def get_measure_handle(self, measure_id: str) -> int:
+        """
+        Retorna o handle de uma master measure (qType='measure') a partir do qId.
+        """
+        if self._doc_handle is None:
+            raise ConnectionError("Nenhum documento aberto. Chame open_doc primeiro.")
+
+        resp = self.rpc(
+            method="GetMeasure",
+            params={"qId": measure_id},
+            handle=self._doc_handle,
+        )
+
+        q_return = resp.get("result", {}).get("qReturn", {})
+        meas_handle = q_return.get("qHandle")
+
+        if meas_handle is None:
+            raise RuntimeError(f"Não foi possível obter handle para a measure {measure_id}")
+
+        return meas_handle
+
+    def get_measure_properties(self, measure_id: str) -> Dict[str, Any]:
+        """
+        Retorna as propriedades (qProp) de uma master measure.
+        Normalmente: qProp.qMeasure.qDef.qDef
+        """
+        meas_handle = self.get_measure_handle(measure_id)
+
+        resp_prop = self.rpc(
+            method="GetProperties",
+            params={},
+            handle=meas_handle,
+        )
+
+        return resp_prop.get("result", {}).get("qProp", {})
+
+    def get_measure_expression(self, measure_id: str) -> str:
+        """
+        Retorna a expressão Qlik de uma master measure (qType='measure').
+        """
+        props = self.get_measure_properties(measure_id)
+
+        try:
+            return props["qMeasure"]["qDef"]["qDef"]
+        except Exception as e:
+            raise RuntimeError(
+                f"Falha ao extrair expressão da measure {measure_id}: {e}"
+            )
+
+    def get_measure_label(self, measure_id: str) -> str:
+        """
+        Retorna o label/título de uma master measure, quando houver.
+        """
+        props = self.get_measure_properties(measure_id)
+        qmeas = props.get("qMeasure", {})
+        qdef = qmeas.get("qDef", {})
+
+        if qdef.get("qLabel"):
+            return qdef["qLabel"]
+
+        if qmeas.get("qLabel"):
+            return qmeas["qLabel"]
+
+        if qmeas.get("qFallbackTitle"):
+            return qmeas["qFallbackTitle"]
+
+        return f"Measure {measure_id}"
+
+    # ---------- KPI Helpers ----------
+
+    def extract_kpi_expression(self, object_id: str) -> str:
+        """
+        Extrai a expressão principal de um KPI a partir das PROPRIEDADES (qProp).
+
+        Estratégia:
+        1) Se houver qHyperCubeDef.qMeasures[0].qDef.qDef  -> usa este (medida inline)
+        2) Se houver qHyperCubeDef.qMeasures[0].qLibraryId -> busca a master measure
+        3) Caso contrário, lança erro explicando que o tipo não é suportado.
+        """
+        props = self.get_object_properties(object_id)
+        qtype = props.get("qInfo", {}).get("qType", "desconhecido")
+
+        hyper_def = props.get("qHyperCubeDef")
+        if not hyper_def:
+            raise RuntimeError(
+                f"Objeto {object_id} (tipo={qtype}) não possui qHyperCubeDef; "
+                f"tipos como text-image, alguns masterobject ou extensões custom "
+                f"não são suportados por este extrator padrão."
+            )
+
+        measures = hyper_def.get("qMeasures") or []
+        if not measures:
+            raise RuntimeError(
+                f"Objeto {object_id} (tipo={qtype}) não possui medidas em qHyperCubeDef."
+            )
+
+        measure_def = measures[0]
+
+        # 1) Medida inline
+        qdef = measure_def.get("qDef")
+        if isinstance(qdef, dict) and qdef.get("qDef"):
+            return qdef["qDef"]
+
+        # 2) Medida da biblioteca (master measure referenciada)
+        qlib_id = measure_def.get("qLibraryId")
+        if qlib_id:
+            return self.get_measure_expression(qlib_id)
+
+        # 3) Não sabemos extrair
+        raise RuntimeError(
+            f"Medida do objeto {object_id} não possui qDef.qDef nem qLibraryId; "
+            f"não é possível extrair expressão automaticamente."
+        )
+
+    def get_kpi_value(self, object_id: str) -> Any:
+        """Retorna o valor de um KPI específico usando o qId do objeto."""
+        expression = self.extract_kpi_expression(object_id)
+        value = self.evaluate_ex(expression)
         return value
 
-    def extract_hypercube(self, app_id: str, object_id: str) -> pd.DataFrame:
-        # Reutiliza conexão atual quando já há um documento aberto para o mesmo app
-        reuse_active = (
-            self._ws is not None and self._doc_handle is not None and self._current_app_id == app_id
-        )
-        ws = self._ws if reuse_active else self._connect(app_id)
-        close_after = not reuse_active
+    def get_kpi_title(self, object_id: str) -> str:
+        """
+        Retorna o título (label) do KPI usando o qId do objeto.
 
-        try:
-            doc_handle = self._doc_handle if reuse_active else self._open_doc_rpc(ws, app_id)
-            obj_handle = self.get_object(object_id, doc_handle=doc_handle, ws=ws)
-            layout = self.get_layout(obj_handle, ws=ws)
-            cube = layout.get("qHyperCube") or {}
+        Ordem:
+        1) layout.title.qString
+        2) qHyperCubeDef.qMeasures[0].qDef.qLabel
+        3) qHyperCubeDef.qMeasures[0].qFallbackTitle
+        4) Label da master measure (se usar qLibraryId)
+        """
+        # 1) Tenta pegar do layout (caso tenha título visual configurado)
+        layout = self.get_object_layout(object_id)
+        title_data = layout.get("title")
+        if isinstance(title_data, dict) and "qString" in title_data:
+            return title_data["qString"]
 
-            dim_infos = cube.get("qDimensionInfo", []) or []
-            meas_infos = cube.get("qMeasureInfo", []) or []
-            dim_names = [d.get("qFallbackTitle", f"Dim_{i}") for i, d in enumerate(dim_infos)]
-            meas_names = [m.get("qFallbackTitle", f"Measure_{i}") for i, m in enumerate(meas_infos)]
-            columns = dim_names + meas_names
+        # 2) Tenta pegar das propriedades (definição da medida)
+        props = self.get_object_properties(object_id)
+        qtype = props.get("qInfo", {}).get("qType", "desconhecido")
 
-            rows = []
-            for page in cube.get("qDataPages", []) or []:
-                for row in page.get("qMatrix", []) or []:
-                    parsed = []
-                    for cell in row:
-                        if isinstance(cell.get("qNum"), (int, float)) and not str(cell.get("qNum")).lower() == "nan":
-                            parsed.append(cell.get("qNum"))
-                        else:
-                            parsed.append(cell.get("qText"))
-                    rows.append(parsed)
+        hyper_def = props.get("qHyperCubeDef")
+        if not hyper_def:
+            return f"(KPI sem título - tipo={qtype})"
 
-            df = pd.DataFrame(rows, columns=columns)
-            return df
-        finally:
-            if close_after:
-                try:
-                    ws.close()
-                except Exception:
-                    pass
+        measures = hyper_def.get("qMeasures") or []
+        if not measures:
+            return f"(KPI sem título - tipo={qtype})"
+
+        measure_def = measures[0]
+
+        # Medida inline
+        qdef = measure_def.get("qDef", {})
+        if isinstance(qdef, dict):
+            if qdef.get("qLabel"):
+                return qdef["qLabel"]
+
+        if measure_def.get("qFallbackTitle"):
+            return measure_def["qFallbackTitle"]
+
+        # Medida de biblioteca
+        qlib_id = measure_def.get("qLibraryId")
+        if qlib_id:
+            return self.get_measure_label(qlib_id)
+
+        return "(KPI sem título)"
+
+    def get_kpi_info(self, object_id: str) -> Dict[str, Any]:
+        """
+        Retorna um dicionário com:
+        - id: qId do objeto
+        - title: título do KPI
+        - expression: expressão Qlik completa
+        - value: valor calculado (EvaluateEx)
+        """
+        title = self.get_kpi_title(object_id)
+        expression = self.extract_kpi_expression(object_id)
+        value = self.evaluate_ex(expression)
+
+        return {
+            "id": object_id,
+            "title": title,
+            "expression": expression,
+            "value": value,
+        }
+
+    def close(self):
+        """Fecha a conexão WebSocket."""
+        if self._ws:
+            self._ws.close()
+            self._ws = None
+            self._doc_handle = None
+            logger.info("Conexão Qlik Engine fechada.")
