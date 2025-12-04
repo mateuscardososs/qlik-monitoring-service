@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint, create_engine, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, UniqueConstraint, create_engine, func
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
@@ -21,6 +21,7 @@ class Panel(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     file_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
+    qlik_app_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -54,6 +55,11 @@ class Panel(Base):
         back_populates="panel",
         cascade="all, delete-orphan",
         uselist=False,
+    )
+    panel_objects: Mapped[list["PanelObject"]] = relationship(
+        "PanelObject",
+        back_populates="panel",
+        cascade="all, delete-orphan",
     )
 
 
@@ -152,8 +158,29 @@ class PanelNotificationRule(Base):
     panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id"), nullable=False)
     frequency: Mapped[str] = mapped_column(String(32), nullable=False)
     last_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    interval_seconds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     panel: Mapped[Panel] = relationship(back_populates="notification_rule")
+
+
+class PanelObject(Base):
+    """Semantic configuration for Qlik objects belonging to a panel."""
+
+    __tablename__ = "panel_objects"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id", ondelete="CASCADE"), nullable=False)
+    object_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    object_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    position: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    panel: Mapped[Panel] = relationship("Panel", back_populates="panel_objects")
 
 
 _engine: Engine | None = None

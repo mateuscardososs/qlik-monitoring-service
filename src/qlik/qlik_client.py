@@ -44,7 +44,11 @@ def calculate_sha256(path: Path) -> str:
             for chunk in iter(lambda: stream.read(CHUNK_SIZE), b""):
                 digest.update(chunk)
     except OSError as exc:
-        logger.error("Falha ao ler arquivo para hashing: %s", exc, extra={"file_path": str(path)})
+        logger.error(
+            "Falha ao ler arquivo para hashing: %s",
+            exc,
+            extra={"file_path": str(path)},
+        )
         raise
     return digest.hexdigest()
 
@@ -71,9 +75,10 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
             "filename": "__QVF_FILE__",
             "file_size": st.st_size,
             "compressed_size": st.st_size,
-            
             "crc": calculate_sha256(path)[:8],
-            "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+            "modified_at": datetime.fromtimestamp(
+                st.st_mtime, tz=timezone.utc
+            ).isoformat(),
         }
         return {
             "manifest": [pseudo_item],
@@ -99,20 +104,26 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
                         "modified_at": modified,
                     }
                 )
+
             namelist = set(archive.namelist())
             for candidate in METADATA_CANDIDATES:
                 if candidate in namelist:
                     with archive.open(candidate) as handle:
                         metadata_snippets[candidate] = _read_text(handle)
     except BadZipFile:
-        logger.warning("Arquivo QVF inválido ou corrompido", extra={"file_path": str(path)})
+        logger.warning(
+            "Arquivo QVF inválido ou corrompido",
+            extra={"file_path": str(path)},
+        )
         st = os.stat(path)
         pseudo_item = {
             "filename": "__QVF_FILE__",
             "file_size": st.st_size,
             "compressed_size": st.st_size,
             "crc": calculate_sha256(path)[:8],
-            "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+            "modified_at": datetime.fromtimestamp(
+                st.st_mtime, tz=timezone.utc
+            ).isoformat(),
         }
         return {
             "manifest": [pseudo_item],
@@ -134,9 +145,13 @@ def extract_qvf_snapshot(path: Path) -> Dict[str, Any]:
     }
 
 
-def compute_diff(previous: Optional[Dict[str, Any]], current: Dict[str, Any]) -> Dict[str, list[Dict[str, Any]]]:
+def compute_diff(
+    previous: Optional[Dict[str, Any]], current: Dict[str, Any]
+) -> Dict[str, list[Dict[str, Any]]]:
     """Compare two snapshots and return added/removed/changed manifest entries."""
-    prev_manifest = previous.get("manifest", []) if previous and not previous.get("error") else []
+    prev_manifest = (
+        previous.get("manifest", []) if previous and not previous.get("error") else []
+    )
     curr_manifest = current.get("manifest", [])
 
     prev_index = {item["filename"]: item for item in prev_manifest}
@@ -149,7 +164,10 @@ def compute_diff(previous: Optional[Dict[str, Any]], current: Dict[str, Any]) ->
     for name in curr_index.keys() & prev_index.keys():
         before = prev_index[name]
         after = curr_index[name]
-        if before.get("crc") != after.get("crc") or before.get("file_size") != after.get("file_size"):
+        if (
+            before.get("crc") != after.get("crc")
+            or before.get("file_size") != after.get("file_size")
+        ):
             changed.append({"filename": name, "before": before, "after": after})
 
     return {"added": added, "removed": removed, "changed": changed}
@@ -159,7 +177,13 @@ def check_one_qvf(
     file_path: str,
     session_factory: Callable[[], Session] | None = None,
 ) -> Optional[CheckResult]:
-    """Process a single QVF file, persisting state and returning diff info when it changed."""
+    """
+    Processa um único ficheiro QVF.
+
+    - Só processa se existir painel cadastrado no banco para esse file_name.
+    - NÃO cria painel automaticamente.
+    - Persiste hash e snapshot; retorna CheckResult quando houver alteração.
+    """
     path = Path(file_path)
     if not path.is_file():
         raise FileNotFoundError(file_path)
@@ -169,13 +193,25 @@ def check_one_qvf(
 
     try:
         file_name = path.name
-        panel_name = path.stem
+        panel_name = path.stem  # ainda útil para logs
         current_hash = calculate_sha256(path)
 
-        panel = repo.get_or_create_panel(file_name=file_name, panel_name=panel_name)
+        # 👉 NOVO: só busca painel, não cria
+        panel = repo.get_panel_by_file_name(file_name)
+        if panel is None:
+            logger.info(
+                "Ignorando QVF %s: nenhum painel cadastrado no banco.",
+                file_name,
+                extra={"panel_id": "-", "file_name": file_name, "hash_prefix": "-"},
+            )
+            if repo.session:
+                repo.session.commit()
+            return None
+
         previous_hash = repo.get_panel_hash(panel.id)
         if previous_hash == current_hash:
-            repo.session.commit()
+            if repo.session:
+                repo.session.commit()
             return None
 
         previous_snapshot = repo.get_panel_snapshot(panel.id)

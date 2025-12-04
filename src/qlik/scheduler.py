@@ -8,9 +8,9 @@ from typing import Callable, Optional
 from sqlalchemy.orm import Session
 
 from configs.settings import Settings, load_settings
-from qlik.notification_service import NotificationService, WebhookNotificationService
-from qlik.qlik_client import CheckResult
-from qlik.scanner import _build_payload, _get_authorized_contacts, configure_logging
+from .notification_service import NotificationService, WebhookNotificationService
+from .qlik_client import CheckResult
+from .scanner import _build_payload, _get_authorized_contacts, configure_logging
 from utils.database import Panel, PanelNotificationRule, create_all, get_session, init_engine
 from utils.repo import Repo
 
@@ -24,6 +24,11 @@ FREQUENCY_DELTAS = {
 
 
 def _is_rule_due(rule: PanelNotificationRule, now: datetime) -> bool:
+    if rule.interval_seconds is not None:
+        if rule.last_sent_at is None:
+            return True
+        return now >= rule.last_sent_at + timedelta(seconds=rule.interval_seconds)
+
     if rule.frequency == "on_change_only":
         return False
     delta = FREQUENCY_DELTAS.get(rule.frequency)

@@ -2,9 +2,12 @@ import os
 import sys
 import traceback
 from datetime import datetime
+from pathlib import Path
 
-# >>> ADICIONE ESTA LINHA PARA CORRIGIR OS IMPORTS <<<
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -21,26 +24,21 @@ from src.qlik.engine_client import QlikEngineClient
 # CONFIGURAÇÃO DO APP / OBJETOS
 # ------------------------------
 
-APP_ID = "7a96ca30-4348-4a79-8ec3-1aef1a5881f8"
+APP_ID = "df28a765-11c3-4fa0-9e3b-4e113d3e6036"
 
 # KPIs da aba (jXADf, pBRbQJ, adJGEL, jYnHvjE, CRHRpf, JemSah, PrUZH, hxERQJ, KxGmq, qLbHzC, eVeUJ)
 KPI_IDS = [
-    "jXADf",
-    "pBRbQJ",
-    "adJGEL",
-    "jYnHvjE",
-    "CRHRpf",
-    "JemSah",
-    "PrUZH",
-    "hxERQJ",
-    "KxGmq",
-    "qLbHzC",
-    "eVeUJ",
+    "tSdKUz",
+    "ntGhDg",
+    "HzWrku",
+    "PjnTH",
+    "HrVUjM",
+    "qXwDzF",
 ]
 
 # ChildObject extra que você pediu
 EXTRA_OBJECT_IDS = [
-    "a56beb3e-397b-4331-a26c-11342dcd1c3d",
+    "DHWwjUc",
 ]
 
 
@@ -244,7 +242,7 @@ def main():
         if engine is not None:
             try:
                 engine.close()
-                print("✔ Conexão com Qlik encerrada.")
+                print(">> Conexao com Qlik encerrada.")
             except Exception:
                 pass
 

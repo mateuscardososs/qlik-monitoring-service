@@ -15,6 +15,7 @@ from utils.database import (
     PanelNotificationRule,
     PanelSemanticSnapshot,
     PanelSnapshot,
+    # PanelObject  # se você precisar, importe aqui também
 )
 
 logger = logging.getLogger(__name__)
@@ -27,10 +28,25 @@ class Repo:
         """Inicializa o repositório com uma sessão de base de dados."""
         from utils.database import get_session
 
-        self.session = session or get_session()
+        self.session: Session = session or get_session()
+
+    # -------------------------
+    # PAINEIS
+    # -------------------------
+
+    def get_panel_by_file_name(self, file_name: str) -> Optional[Panel]:
+        """Retorna o painel pelo nome de ficheiro, se existir."""
+        stmt = select(Panel).where(Panel.file_name == file_name)
+        return self.session.execute(stmt).scalar_one_or_none()
 
     def get_or_create_panel(self, file_name: str, panel_name: str) -> Panel:
-        """Obtém ou cria um registo de Painel com base no seu nome de ficheiro."""
+        """
+        Obtém ou cria um registo de Painel com base no seu nome de ficheiro.
+
+        ⚠️ No fluxo novo do scanner, NÃO usamos mais este método
+        (usamos apenas get_panel_by_file_name), mas ele é mantido
+        por compatibilidade com outros pontos/eventuais scripts.
+        """
         stmt = select(Panel).where(Panel.file_name == file_name)
         panel = self.session.execute(stmt).scalar_one_or_none()
         if not panel:
@@ -42,6 +58,10 @@ class Repo:
                 extra={"file_name": file_name, "panel_id": panel.id},
             )
         return panel
+
+    # -------------------------
+    # HASHES / SNAPSHOTS
+    # -------------------------
 
     def upsert_panel_hash(self, panel_id: int, sha256: str) -> None:
         """Atualiza ou insere um registo de hash para um painel."""
@@ -77,12 +97,16 @@ class Repo:
 
     def get_semantic_snapshot(self, panel_id: int) -> Optional[Dict[str, Any]]:
         """Retorna o último snapshot semântico para um painel, se existir."""
-        stmt = select(PanelSemanticSnapshot.data).where(PanelSemanticSnapshot.panel_id == panel_id)
+        stmt = select(PanelSemanticSnapshot.data).where(
+            PanelSemanticSnapshot.panel_id == panel_id
+        )
         return self.session.execute(stmt).scalar_one_or_none()
 
     def upsert_semantic_snapshot(self, panel_id: int, data: Dict[str, Any]) -> None:
         """Atualiza ou insere snapshot semântico."""
-        stmt = select(PanelSemanticSnapshot).where(PanelSemanticSnapshot.panel_id == panel_id)
+        stmt = select(PanelSemanticSnapshot).where(
+            PanelSemanticSnapshot.panel_id == panel_id
+        )
         record = self.session.execute(stmt).scalar_one_or_none()
         if record:
             record.data = data
@@ -91,15 +115,17 @@ class Repo:
             self.session.add(record)
         self.session.flush()
 
+    # -------------------------
+    # CONTACTOS / PERMISSÕES
+    # -------------------------
+
     def get_authorized_contacts(
         self,
         panel_id: int,
         min_level: PermissionLevel,
     ) -> List[Dict[str, Optional[str]]]:
         """Retorna os contactos autorizados (telefone e/ou e-mail) para um dado painel."""
-        allowed_levels = [
-            level.value for level in PermissionLevel if level.allows(min_level)
-        ]
+        allowed_levels = [level.value for level in PermissionLevel if level.allows(min_level)]
 
         stmt = (
             select(
@@ -129,17 +155,14 @@ class Repo:
         panel_id: int,
         min_level: PermissionLevel,
     ) -> List[Dict[str, Optional[str]]]:
-        """Alias compativel para testes antigos; delega para get_authorized_contacts."""
+        """Alias compatível para testes antigos; delega para get_authorized_contacts."""
         return self.get_authorized_contacts(panel_id, min_level)
-
-    def close(self) -> None:
-        """Fecha a sessão subjacente se esta pertencer a esta instância do repositório."""
-        if self.session:
-            self.session.close()
 
     def get_notification_rules(self) -> list[tuple[PanelNotificationRule, Panel]]:
         """Lista as regras de notificação e seus painéis associados."""
-        stmt = select(PanelNotificationRule, Panel).join(Panel, PanelNotificationRule.panel_id == Panel.id)
+        stmt = select(PanelNotificationRule, Panel).join(
+            Panel, PanelNotificationRule.panel_id == Panel.id
+        )
         return list(self.session.execute(stmt).all())
 
     def get_or_create_phone(self, phone_e164: str) -> Contact:
@@ -176,3 +199,11 @@ class Repo:
         self.session.flush()
         return permission
 
+    # -------------------------
+    # UTIL
+    # -------------------------
+
+    def close(self) -> None:
+        """Fecha a sessão subjacente se esta pertencer a esta instância do repositório."""
+        if self.session:
+            self.session.close()

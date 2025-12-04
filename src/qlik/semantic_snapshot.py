@@ -1,12 +1,14 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Callable
 
 import pandas as pd
+from sqlalchemy.orm import Session
 
 from qlik.engine_client import QlikEngineClient
-from qlik.panel_metrics_config import PANEL_METRICS
+from qlik.panel_metrics_config import get_panel_config
+from utils.database import get_session
 
 logger = logging.getLogger("qlik.semantic_snapshot")
 
@@ -17,14 +19,22 @@ def _safe_serialize_df(df: pd.DataFrame, limit: int = 200) -> List[Dict[str, Any
     return limited.to_dict(orient="records")
 
 
-def capture_semantic_snapshot(panel_id: int, engine_client: QlikEngineClient) -> Dict[str, Any]:
+def capture_semantic_snapshot(
+    panel_id: int,
+    engine_client: QlikEngineClient,
+    session_factory: Callable[[], Session] | None = None,
+) -> Dict[str, Any]:
     """
-    Usa PANEL_METRICS para ler KPIs e HyperCubes via Qlik Engine.
+    Lê configuração do painel no banco (panel_objects) e captura KPIs/Hypercubes via Qlik Engine.
     Retorna dict {metric_name: valor_serializavel}.
     """
-    cfg = PANEL_METRICS.get(str(panel_id))
-    if not cfg:
-        logger.info("Nenhuma config semântica para panel_id=%s", panel_id)
+    session_factory = session_factory or get_session
+
+    try:
+        with session_factory() as db:
+            cfg = get_panel_config(db, panel_id)
+    except Exception as exc:
+        logger.info("Nenhuma config semantica para panel_id=%s: %s", panel_id, exc)
         return {}
 
     app_id = cfg.get("app_id")
@@ -46,20 +56,14 @@ def capture_semantic_snapshot(panel_id: int, engine_client: QlikEngineClient) ->
                 continue
 
             try:
-                if typ == "expression":
-                    val = engine_client.evaluate_expression(entry["expression"])
+                if typ == "expression" and entry.get("id"):
+                    val = engine_client.evaluate_ex(entry["id"])
                     snapshot[name] = {"type": "expression", "value": val}
-                elif typ == "kpi":
-                    if entry.get("expression"):
-                        val = engine_client.evaluate_expression(entry["expression"])
-                        snapshot[name] = {"type": "kpi", "value": val}
-                    elif entry.get("id"):
-                        obj_handle = engine_client.get_object(entry["id"])
-                        layout = engine_client.get_layout(obj_handle)
-                        snapshot[name] = {"type": "kpi_layout", "layout": layout}
-                elif typ == "hypercube":
-                    df = engine_client.extract_hypercube(app_id, entry["id"])
-                    snapshot[name] = {"type": "hypercube", "rows": _safe_serialize_df(df)}
+                elif typ == "kpi" and entry.get("id"):
+                    snapshot[name] = {"type": "kpi", "value": engine_client.get_kpi_value(entry["id"])}
+                elif typ == "hypercube" and entry.get("id"):
+                    layout = engine_client.get_object_layout(entry["id"])
+                    snapshot[name] = {"type": "hypercube_layout", "layout": layout}
             except Exception as exc:  # pragma: no cover - integrações externas
                 logger.warning("Falha ao capturar %s (%s): %s", name, typ, exc)
     finally:
