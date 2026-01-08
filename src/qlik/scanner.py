@@ -16,6 +16,7 @@ from utils.repo import Repo
 
 from qlik.engine_client import QlikEngineClient
 from qlik.notification_service import NotificationService, WebhookNotificationService
+from qlik.payload_builder import build_webhook_payload
 from qlik.qlik_client import (
     CheckResult,
     calculate_sha256,
@@ -240,27 +241,13 @@ def _build_payload(
     semantic_snapshot: Optional[Dict[str, Any]] = None,
     semantic_diff: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Monta o payload JSON para enviar ao webhook."""
-    return {
-        "panel": {
-            "id": result.panel_id,
-            "name": result.panel_name,
-            "file_name": result.file_name,
-            "hash": result.sha256,
-        },
-        "triggered_at": datetime.now(timezone.utc).isoformat(),
-        "hash": result.sha256,
-        "sha256": result.sha256,
-        "previous_snapshot": result.previous_snapshot,
-        "current_snapshot": result.current_snapshot,
-        "diff": result.diff,
-        "semantic_snapshot": semantic_snapshot,
-        "semantic_diff": semantic_diff,
-        "authorized_contacts": list(authorized_contacts),
-        "instrucoes": (
-            "Gerar texto breve e executivo com mudanças (de / para) e percentuais."
-        ),
-    }
+    """Wrapper para manter compatibilidade com scheduler/tests."""
+    return build_webhook_payload(
+        result,
+        authorized_contacts,
+        semantic_snapshot=semantic_snapshot,
+        semantic_diff=semantic_diff,
+    )
 
 
 def _process_result(

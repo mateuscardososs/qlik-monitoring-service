@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from configs.settings import PermissionLevel
@@ -15,10 +15,12 @@ from utils.database import (
     PanelNotificationRule,
     PanelSemanticSnapshot,
     PanelSnapshot,
-    # PanelObject  # se você precisar, importe aqui também
 )
 
 logger = logging.getLogger(__name__)
+
+# evita ALTER TABLE repetidos no ciclo do watcher
+_SEND_IF_NO_CHANGE_COLUMN_CHECKED = False
 
 
 class Repo:
@@ -28,25 +30,14 @@ class Repo:
         """Inicializa o repositório com uma sessão de base de dados."""
         from utils.database import get_session
 
-        self.session: Session = session or get_session()
+        self.session = session or get_session()
 
-    # -------------------------
-    # PAINEIS
-    # -------------------------
-
-    def get_panel_by_file_name(self, file_name: str) -> Optional[Panel]:
-        """Retorna o painel pelo nome de ficheiro, se existir."""
-        stmt = select(Panel).where(Panel.file_name == file_name)
-        return self.session.execute(stmt).scalar_one_or_none()
+    # ---------------------------------------------------------------------
+    # PAINÉIS
+    # ---------------------------------------------------------------------
 
     def get_or_create_panel(self, file_name: str, panel_name: str) -> Panel:
-        """
-        Obtém ou cria um registo de Painel com base no seu nome de ficheiro.
-
-        ⚠️ No fluxo novo do scanner, NÃO usamos mais este método
-        (usamos apenas get_panel_by_file_name), mas ele é mantido
-        por compatibilidade com outros pontos/eventuais scripts.
-        """
+        """Obtém ou cria um registo de Painel com base no seu nome de ficheiro."""
         stmt = select(Panel).where(Panel.file_name == file_name)
         panel = self.session.execute(stmt).scalar_one_or_none()
         if not panel:
@@ -59,9 +50,24 @@ class Repo:
             )
         return panel
 
-    # -------------------------
-    # HASHES / SNAPSHOTS
-    # -------------------------
+    def get_panel_by_file_name(self, file_name: str) -> Optional[Panel]:
+        """Retorna um painel pelo nome de ficheiro, se existir."""
+        stmt = select(Panel).where(Panel.file_name == file_name)
+        return self.session.execute(stmt).scalar_one_or_none()
+
+    def list_panels_with_app_id(self) -> List[Panel]:
+        """Retorna todos os painéis que possuem qlik_app_id cadastrado."""
+        stmt = select(Panel).where(Panel.qlik_app_id.isnot(None))
+        return list(self.session.execute(stmt).scalars().all())
+
+    def get_panel_by_id(self, panel_id: int) -> Optional[Panel]:
+        """Retorna um painel pelo seu ID."""
+        stmt = select(Panel).where(Panel.id == panel_id)
+        return self.session.execute(stmt).scalar_one_or_none()
+
+    # ---------------------------------------------------------------------
+    # HASH / SNAPSHOT
+    # ---------------------------------------------------------------------
 
     def upsert_panel_hash(self, panel_id: int, sha256: str) -> None:
         """Atualiza ou insere um registo de hash para um painel."""
@@ -115,9 +121,9 @@ class Repo:
             self.session.add(record)
         self.session.flush()
 
-    # -------------------------
-    # CONTACTOS / PERMISSÕES
-    # -------------------------
+    # ---------------------------------------------------------------------
+    # CONTATOS / PERMISSÕES
+    # ---------------------------------------------------------------------
 
     def get_authorized_contacts(
         self,
@@ -125,7 +131,9 @@ class Repo:
         min_level: PermissionLevel,
     ) -> List[Dict[str, Optional[str]]]:
         """Retorna os contactos autorizados (telefone e/ou e-mail) para um dado painel."""
-        allowed_levels = [level.value for level in PermissionLevel if level.allows(min_level)]
+        allowed_levels = [
+            level.value for level in PermissionLevel if level.allows(min_level)
+        ]
 
         stmt = (
             select(
@@ -158,13 +166,6 @@ class Repo:
         """Alias compatível para testes antigos; delega para get_authorized_contacts."""
         return self.get_authorized_contacts(panel_id, min_level)
 
-    def get_notification_rules(self) -> list[tuple[PanelNotificationRule, Panel]]:
-        """Lista as regras de notificação e seus painéis associados."""
-        stmt = select(PanelNotificationRule, Panel).join(
-            Panel, PanelNotificationRule.panel_id == Panel.id
-        )
-        return list(self.session.execute(stmt).all())
-
     def get_or_create_phone(self, phone_e164: str) -> Contact:
         """Garante a existência de um contacto identificado por telefone."""
         stmt = select(Contact).where(Contact.phone_e164 == phone_e164)
@@ -181,7 +182,7 @@ class Repo:
         panel: Panel,
         level: PermissionLevel,
     ) -> ContactPanelPermission:
-        """Associa um contacto a um painel com o nivel informado."""
+        """Associa um contacto a um painel com o nível informado."""
         stmt = select(ContactPanelPermission).where(
             ContactPanelPermission.contact_id == contact.id,
             ContactPanelPermission.panel_id == panel.id,
@@ -199,9 +200,42 @@ class Repo:
         self.session.flush()
         return permission
 
-    # -------------------------
-    # UTIL
-    # -------------------------
+    # ---------------------------------------------------------------------
+    # REGRAS DE NOTIFICAÇÃO
+    # ---------------------------------------------------------------------
+
+    def get_notification_rules(self) -> list[tuple[PanelNotificationRule, Panel]]:
+        """Lista as regras de notificação e seus painéis associados."""
+        global _SEND_IF_NO_CHANGE_COLUMN_CHECKED
+
+        # Compatibilidade: garante a coluna send_if_no_change em bancos já existentes.
+        if not _SEND_IF_NO_CHANGE_COLUMN_CHECKED:
+            try:
+                dialect = self.session.bind.dialect.name  # type: ignore[union-attr]
+            except Exception:
+                dialect = ""
+
+            if dialect == "postgresql":
+                try:
+                    self.session.execute(
+                        text(
+                            "ALTER TABLE panel_notification_rules "
+                            "ADD COLUMN IF NOT EXISTS send_if_no_change BOOLEAN DEFAULT FALSE"
+                        )
+                    )
+                    self.session.commit()
+                except Exception:
+                    self.session.rollback()
+            _SEND_IF_NO_CHANGE_COLUMN_CHECKED = True
+
+        stmt = select(PanelNotificationRule, Panel).join(
+            Panel, PanelNotificationRule.panel_id == Panel.id
+        )
+        return list(self.session.execute(stmt).all())
+
+    # ---------------------------------------------------------------------
+    # GERÊNCIA DE SESSÃO
+    # ---------------------------------------------------------------------
 
     def close(self) -> None:
         """Fecha a sessão subjacente se esta pertencer a esta instância do repositório."""

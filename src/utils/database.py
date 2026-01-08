@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, UniqueConstraint, create_engine, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, create_engine, func
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
@@ -152,13 +152,14 @@ class PanelNotificationRule(Base):
     """Defines how often a panel should be notified, independent of diffs."""
 
     __tablename__ = "panel_notification_rules"
-    __table_args__ = (UniqueConstraint("panel_id", name="uq_panel_notification_rule"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id"), nullable=False)
+    # Alguns bancos antigos podem ter sido criados sem coluna id; usamos panel_id como PK.
+    panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id"), primary_key=True)
     frequency: Mapped[str] = mapped_column(String(32), nullable=False)
     last_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     interval_seconds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    send_if_no_change: Mapped[Optional[bool]] = mapped_column(
+        Boolean, nullable=True, server_default="false", default=False
+    )
 
     panel: Mapped[Panel] = relationship(back_populates="notification_rule")
 

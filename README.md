@@ -53,6 +53,7 @@ appwpp/
    ```bash
    pip install -r requirements.txt
    ```
+4. Copie `.env.example` para `.env` e preencha (não versione `.env` nem certificados).
 
 ## Execução Local (PYTHONPATH=./src)
 - Scanner (varredura única):  

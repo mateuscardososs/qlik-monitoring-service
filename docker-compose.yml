@@ -31,6 +31,8 @@ services:
       context: .
       dockerfile: Dockerfile.scanner
     container_name: scanner
+    environment:
+      - WEBHOOK_URL=http://webhook:8000/enviar
     env_file:
       - .env
     depends_on:

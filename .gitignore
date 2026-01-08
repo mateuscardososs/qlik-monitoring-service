@@ -11,3 +11,8 @@ app.db
 *.qvf
 coverage.xml
 htmlcov/
+.env*
+*.pem
+*.key
+*.crt
+certificados/
