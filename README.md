@@ -73,13 +73,24 @@ appwpp/
 - `python scripts/init_db.py` — cria o banco conforme `DATABASE_URL`.
 - `python scripts/manage_permissions.py --panel-file Vendas.qvf --phone +5581999990012 --permission admin`
 - `python scripts/send_kpi_report.py` — extrai KPIs do app configurado e envia email HTML.
+- `python scripts/manage_panel_objects.py --panel-id 1 --object "id=abc,type=kpi,name=Vendas,position=1"` — cadastra/atualiza objetos (panel_objects) para snapshots semânticos.
 - `PYTHONPATH=./src python -m qlik.tools.make_test_qvf --name Demo.qvf --update` — gera/atualiza QVF demo.
 - `PYTHONPATH=./src python -m mail_utils.send_email_only --to seu@email` — teste rápido de SMTP.
+
+### Configurando objetos para snapshots semânticos
+- Use `scripts/manage_panel_objects.py` para registrar os objetos de um painel no banco (tabela panel_objects).
+- Exemplo criando/atualizando via arquivo:  
+  `python scripts/manage_panel_objects.py --panel-file Vendas.qvf --object "id=adJGEL,type=kpi,name=Receita,position=1" --object "id=chart123,type=hypercube,name=Detalhe"`  
+- Se o painel já existir, prefira `--panel-id 42` em vez de `--panel-file`.
 
 ## Fluxo Scanner + Webhook
 1. **scanner/watch** calcula SHA256, snapshot e diff do QVF; busca contatos autorizados e envia payload para o webhook.
 2. **webhook** valida token, gera resumo no Gemini, tenta WhatsApp (template e fallback texto) e e-mail (SMTP).
-3. **scheduler** dispara notificações periódicas (daily/weekly/monthly) reutilizando o payload do scanner.
+3. **scheduler** dispara notificações periódicas, priorizando `schedule_cron` dos painéis e, na ausência dele, regras `panel_notification_rules` (daily/weekly/monthly ou interval_seconds).
+
+## Agendamento
+- Preencha `schedule_cron` no painel (ex.: `0 8 * * *` para 8h UTC diariamente). O scheduler usa `croniter` e grava `last_scheduled_notification_at` após cada envio.
+- Se não houver `schedule_cron`, continuam valendo as regras de `panel_notification_rules` (frequency/interval_seconds), usadas também pelo watcher para notificações por alteração.
 
 ## Testes
 - Unitários: `PYTHONPATH=./src pytest tests/unit`

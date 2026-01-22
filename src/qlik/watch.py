@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 
 load_dotenv()  # carrega variáveis do .env
 
-from configs.settings import Settings, load_settings
+from configs.settings import PermissionLevel, Settings, load_settings
 from qlik.engine_client import QlikEngineClient
 from qlik.notification_service import WebhookNotificationService
 from qlik.payload_builder import build_webhook_payload
@@ -155,13 +155,17 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                     extra={"panel_id": panel.id, "panel_name": panel.name},
                 )
 
+            min_level = PermissionLevel.from_string(
+                getattr(panel, "min_permission_level", None),
+                default=settings.default_min_permission,
+            )
             authorized_contacts = _get_authorized_contacts(
-                get_session, panel.id, settings.default_min_permission
+                get_session, panel.id, min_level
             )
             if not authorized_contacts:
                 logger.warning(
                     "Nenhum contacto autorizado (>= %s), notificacao ignorada",
-                    settings.default_min_permission.value,
+                    min_level.value,
                     extra={"panel_id": panel.id, "panel_name": panel.name},
                 )
                 continue

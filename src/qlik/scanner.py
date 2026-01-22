@@ -198,6 +198,25 @@ def _get_authorized_contacts(
         session.close()
 
 
+def _resolve_min_permission_for_panel(
+    panel_id: int,
+    session_factory: Callable[[], Session],
+    default_min: PermissionLevel,
+) -> PermissionLevel:
+    """Obtém o nível mínimo configurado no painel, com fallback global."""
+    session = session_factory()
+    try:
+        repo = Repo(session)
+        panel = repo.get_panel_by_id(panel_id)
+        return PermissionLevel.from_string(
+            getattr(panel, "min_permission_level", None),
+            default=default_min,
+        )
+    except Exception:
+        return default_min
+    finally:
+        session.close()
+
 def _log_diff_details(result: CheckResult) -> None:
     """Regista os detalhes de um diff (adicionado, removido, alterado)."""
     diff = result.diff
@@ -274,8 +293,11 @@ def _process_result(
 
     _log_diff_details(result)
 
+    min_level = _resolve_min_permission_for_panel(
+        result.panel_id, session_factory, settings.default_min_permission
+    )
     authorized_contacts = _get_authorized_contacts(
-        session_factory, result.panel_id, settings.default_min_permission
+        session_factory, result.panel_id, min_level
     )
     logger.info(
         "Encontrados %d contactos autorizados", len(authorized_contacts), extra=context
@@ -283,7 +305,7 @@ def _process_result(
     if not authorized_contacts:
         logger.warning(
             "Nenhum contacto autorizado (>= %s), notificação ignorada",
-            settings.default_min_permission.value,
+            min_level.value,
             extra=context,
         )
         return

@@ -17,6 +17,8 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 from configs.settings import Settings, get_settings, load_settings
 from qlik.notification_service import WebhookNotificationService
+from qlik.panel_metrics_config import get_panel_config
+from utils.database import PanelSemanticSnapshot, get_session, init_engine
 
 
 # ----------------------------- Logging --------------------------------- #
@@ -292,6 +294,179 @@ async def call_gemini(prompt: str, context: dict, settings: Settings) -> str | N
         )
         return None
 
+
+_db_ready = False
+
+
+def _get_db_session(settings: Settings):
+    """Inicializa o engine sob demanda e devolve uma sessão ou None se falhar."""
+    global _db_ready
+    try:
+        if not _db_ready:
+            init_engine(settings.database_url)
+            _db_ready = True
+        return get_session()
+    except Exception:
+        return None
+
+
+def _load_config_objects(panel_id: int, settings: Settings) -> list[dict[str, Any]]:
+    """Busca objetos cadastrados para o painel (panel_objects)."""
+    session = _get_db_session(settings)
+    if session is None:
+        return []
+    try:
+        cfg = get_panel_config(session, panel_id)
+        return cfg.get("objects") or []
+    except Exception:
+        return []
+    finally:
+        session.close()
+
+
+def _load_semantic_snapshot_from_db(panel_id: int, settings: Settings) -> Dict[str, Any] | None:
+    session = _get_db_session(settings)
+    if session is None:
+        return None
+    try:
+        row = (
+            session.query(PanelSemanticSnapshot)
+            .filter(PanelSemanticSnapshot.panel_id == panel_id)
+            .one_or_none()
+        )
+        return row.data if row else None
+    except Exception:
+        return None
+    finally:
+        session.close()
+
+
+# ----------------------------- Helpers de email ----------------------- #
+def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[dict[str, str]]:
+    """
+    Tenta extrair linhas de todos os objetos cadastrados no painel, com valores.
+    Prefere semantic_snapshot (payload ou banco). Fallback para manifest básico.
+    """
+    rows: list[dict[str, str]] = []
+
+    semantic = payload.semantic_snapshot or _load_semantic_snapshot_from_db(payload.panel.id, settings) or {}
+    manifest = (payload.current_snapshot or {}).get("manifest") or []
+    manifest_by_id = {m.get("id"): m for m in manifest if isinstance(m, dict) and m.get("id")}
+
+    def _value_text(raw: Any) -> str:
+        if isinstance(raw, dict):
+            inner = raw.get("value", raw)
+            if isinstance(inner, dict):
+                return str(inner.get("qText") or inner.get("qNum") or inner.get("value") or "-")
+            return str(inner or "-")
+        if raw is None:
+            return "-"
+        return str(raw)
+
+    # Prioriza os objetos cadastrados no banco
+    config_objects = _load_config_objects(payload.panel.id, settings)
+    if config_objects:
+        seen: set[str] = set()
+        for obj in config_objects:
+            obj_id = obj.get("id") or obj.get("object_id")
+            name = obj.get("name") or obj_id or "-"
+            info = semantic.get(name) if isinstance(semantic, dict) else None
+            if isinstance(semantic, dict) and info is None and obj_id:
+                info = semantic.get(obj_id)
+            info = info or {}
+            raw_value = info.get("value") or info.get("layout") or info
+            manifest_entry = manifest_by_id.get(obj_id)
+            expr_text = "-"
+            if isinstance(info, dict):
+                expr_text = str(info.get("expression") or "-")
+            if expr_text == "-" and manifest_entry:
+                expr_text = str(manifest_entry.get("definition") or "-")
+            value_text = _value_text(raw_value)
+            if value_text == "-" and manifest_entry:
+                value_text = str(manifest_entry.get("value") or "-")
+            rows.append(
+                {
+                    "id": str(obj_id or name),
+                    "title": str(name),
+                    "expression": expr_text,
+                    "value": value_text,
+                }
+            )
+            if obj_id:
+                seen.add(str(obj_id))
+            seen.add(str(name))
+
+        # adiciona quaisquer outras entradas semânticas que não estavam na config
+        if isinstance(semantic, dict):
+            for name, info in semantic.items():
+                if str(name) in seen:
+                    continue
+                raw_value = info.get("value") if isinstance(info, dict) else info
+                manifest_entry = manifest_by_id.get(name)
+                expr_text = str(info.get("expression") or "-") if isinstance(info, dict) else "-"
+                if expr_text == "-" and manifest_entry:
+                    expr_text = str(manifest_entry.get("definition") or "-")
+                value_text = _value_text(raw_value)
+                if value_text == "-" and manifest_entry:
+                    value_text = str(manifest_entry.get("value") or "-")
+                rows.append(
+                    {
+                        "id": str(name),
+                        "title": str(info.get("title") or info.get("name") or name) if isinstance(info, dict) else str(name),
+                        "expression": expr_text,
+                        "value": value_text,
+                    }
+                )
+
+    if rows:
+        return rows
+
+    # fallback: manifest do snapshot atual (usado quando não temos semântico)
+    for entry in manifest:
+        if not isinstance(entry, dict):
+            continue
+        obj_id = entry.get("id")
+        if not obj_id:
+            continue  # ignora manifest de arquivos QVF (sem id de objeto)
+        rows.append(
+            {
+                "id": str(obj_id),
+                "title": str(entry.get("title") or obj_id),
+                "expression": str(entry.get("definition") or "-"),
+                "value": str(entry.get("value") or "-"),
+            }
+        )
+    return rows
+
+
+def _render_objects_table(rows: list[dict[str, str]]) -> str:
+    """Gera HTML de tabela simples para os objetos/KPIs."""
+    header = """
+    <table style="border-collapse:collapse; width:100%; margin-top:12px; font-family:Arial, Helvetica, sans-serif; font-size:14px;">
+      <thead>
+        <tr style="background:#f7f7f7; border:1px solid #ddd;">
+          <th style="padding:6px 8px; border:1px solid #ddd; text-align:left;">Objeto</th>
+          <th style="padding:6px 8px; border:1px solid #ddd; text-align:left;">Título</th>
+          <th style="padding:6px 8px; border:1px solid #ddd; text-align:left;">Expressão</th>
+          <th style="padding:6px 8px; border:1px solid #ddd; text-align:left;">Valor</th>
+        </tr>
+      </thead>
+      <tbody>
+    """
+    body_rows = []
+    for r in rows:
+        body_rows.append(
+            f"""
+        <tr>
+          <td style="padding:6px 8px; border:1px solid #ddd; font-family:monospace;">{r.get("id","-")}</td>
+          <td style="padding:6px 8px; border:1px solid #ddd;">{r.get("title","-")}</td>
+          <td style="padding:6px 8px; border:1px solid #ddd; font-family:monospace;">{r.get("expression","-")}</td>
+          <td style="padding:6px 8px; border:1px solid #ddd; text-align:right;">{r.get("value","-")}</td>
+        </tr>
+        """
+        )
+    footer = "\n      </tbody>\n    </table>"
+    return header + "".join(body_rows) + footer
 
 
 # ----------------------------- WhatsApp -------------------------------- #
@@ -582,10 +757,14 @@ async def enviar(
         # Email
         if contact.email:
             subject = f"Update: {panel_name}"
+            object_rows = _extract_object_rows(payload, settings)
+            objects_table = _render_objects_table(object_rows) if object_rows else ""
+            objects_section = f"<h2>KPIs / Objetos</h2>{objects_table}" if objects_table else ""
             body_html = (
                 "<html><body>"
                 f"<p>Atualizacao para <strong>{panel_name}</strong>.</p>"
                 f"<h2>Resumo</h2><p>{resumo.replace(chr(10), '<br>')}</p>"
+                f"{objects_section}"
                 f"<h2>Detalhes</h2><pre>{top_lines}</pre>"
                 f"<hr><p><small>Hash: {hash_curto} | {ts_local}</small></p>"
                 "</body></html>"

@@ -5,9 +5,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
+from croniter import croniter
 from sqlalchemy.orm import Session
 
-from configs.settings import Settings, load_settings
+from configs.settings import PermissionLevel, Settings, load_settings
 from .notification_service import NotificationService, WebhookNotificationService
 from .qlik_client import CheckResult
 from .scanner import _build_payload, _get_authorized_contacts, configure_logging
@@ -60,6 +61,81 @@ def _build_scheduled_result(panel: Panel, repo: Repo, sha256: str) -> CheckResul
     )
 
 
+def _normalize_dt(value: Optional[datetime]) -> Optional[datetime]:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _is_cron_due(panel: Panel, now: datetime, poll_interval_seconds: int) -> bool:
+    """
+    Verifica se o painel deve disparar via schedule_cron.
+
+    Usa croniter a partir do último envio; se nunca enviou, considera a janela
+    de poll para não disparar de imediato fora do horário.
+    """
+    if not panel.schedule_cron:
+        return False
+
+    last_sent = _normalize_dt(panel.last_scheduled_notification_at)
+    base = last_sent or (now - timedelta(seconds=poll_interval_seconds))
+
+    try:
+        iterator = croniter(panel.schedule_cron, base)
+        next_run = iterator.get_next(datetime)
+    except Exception:
+        logger.warning(
+            "Expressao cron invalida para painel; agendamento ignorado",
+            extra={"panel_id": panel.id, "schedule_cron": panel.schedule_cron},
+        )
+        return False
+
+    return now >= next_run
+
+
+def _send_scheduled_notification(
+    panel: Panel,
+    repo: Repo,
+    service: NotificationService,
+    settings: Settings,
+    now: datetime,
+    *,
+    schedule_meta: dict[str, str],
+) -> None:
+    context = {"panel_id": panel.id, "panel_name": panel.name, "file_name": panel.file_name}
+
+    min_level = PermissionLevel.from_string(
+        getattr(panel, "min_permission_level", None),
+        default=settings.default_min_permission,
+    )
+    authorized_contacts = _get_authorized_contacts(
+        get_session, panel.id, min_level
+    )
+    if not authorized_contacts:
+        logger.warning(
+            "Nenhum contacto autorizado para envio agendado",
+            extra=context,
+        )
+        return
+
+    sha256 = repo.get_panel_hash(panel.id) or "scheduled"
+    result = _build_scheduled_result(panel, repo, sha256)
+    payload = _build_payload(result, authorized_contacts)
+
+    service.send_scheduled(
+        {"id": panel.id, "name": panel.name, "file_name": panel.file_name, "hash": sha256},
+        schedule_meta,
+        payload=payload,
+        context=context,
+    )
+
+    panel.last_scheduled_notification_at = now
+    repo.session.add(panel)
+    repo.session.commit()
+
+
 def run_scheduled_notifications(
     settings: Settings,
     session_factory: Callable[[], "Session"] = get_session,
@@ -68,12 +144,40 @@ def run_scheduled_notifications(
 ) -> None:
     """Processa notificacoes agendadas segundo panel_notification_rules."""
     now = datetime.now(timezone.utc)
+    poll_interval_seconds = int(getattr(settings, "poll_interval", 30) or 30)
     session = session_factory()
     repo = Repo(session)
     service = notification_service or WebhookNotificationService(settings)
     try:
+        # 1) Agendamentos cron (schedule_cron no Panel) - prioridade
+        cron_panels = (
+            session.query(Panel)
+            .filter(Panel.schedule_cron.isnot(None))
+            .filter(Panel.schedule_cron != "")
+            .all()
+        )
+        cron_handled_panels = set()
+        for panel in cron_panels:
+            if _is_cron_due(panel, now, poll_interval_seconds):
+                logger.info(
+                    "Notificacao agendada (cron) disparada",
+                    extra={"panel_id": panel.id, "schedule_cron": panel.schedule_cron},
+                )
+                _send_scheduled_notification(
+                    panel,
+                    repo,
+                    service,
+                    settings,
+                    now,
+                    schedule_meta={"schedule_cron": panel.schedule_cron},
+                )
+                cron_handled_panels.add(panel.id)
+
+        # 2) Regras antigas (panel_notification_rules) - usado quando não há cron
         rules_with_panels = repo.get_notification_rules()
         for rule, panel in rules_with_panels:
+            if panel.id in cron_handled_panels:
+                continue  # evita disparo duplo quando cron está configurado
             context = {"panel_id": panel.id, "panel_name": panel.name, "file_name": panel.file_name}
             if not _is_rule_due(rule, now):
                 continue
@@ -83,8 +187,12 @@ def run_scheduled_notifications(
                 extra={"panel_id": panel.id, "frequency": rule.frequency},
             )
 
+            min_level = PermissionLevel.from_string(
+                getattr(panel, "min_permission_level", None),
+                default=settings.default_min_permission,
+            )
             authorized_contacts = _get_authorized_contacts(
-                session_factory, panel.id, settings.default_min_permission
+                session_factory, panel.id, min_level
             )
             if not authorized_contacts:
                 logger.warning(

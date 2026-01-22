@@ -83,17 +83,59 @@ def carregar_config_smtp():
 # EXTRAÇÃO DE KPIs NO QLIK
 # ------------------------------
 
+def _guess_expression_from_layout(layout: dict) -> str | None:
+    """Tenta extrair a expressão do layout do objeto."""
+    hyper = layout.get("qHyperCube") or {}
+    measure_info = hyper.get("qMeasureInfo") or []
+    if measure_info:
+        info = measure_info[0] or {}
+        # qDef pode aparecer em alguns tipos de objeto; qLibraryId indica medida de biblioteca.
+        if info.get("qDef"):
+            return info.get("qDef")
+        if info.get("qLibraryId"):
+            return f"library:{info.get('qLibraryId')}"
+    # Algumas definições ficam em qLayoutExclude
+    layout_exclude = layout.get("qLayoutExclude") or {}
+    hyper_exclude = layout_exclude.get("qHyperCubeDef") or {}
+    measures = hyper_exclude.get("qMeasures") or []
+    if measures:
+        measure = measures[0] or {}
+        qdef = measure.get("qDef") or {}
+        if isinstance(qdef, dict) and qdef.get("qDef"):
+            return qdef["qDef"]
+    return None
+
+
 def extrair_kpis(engine: QlikEngineClient):
     kpi_results = []
     erros = []
 
     all_ids = KPI_IDS + EXTRA_OBJECT_IDS
+    meta_index = {obj.get("id"): obj for obj in engine.list_kpi_objects(APP_ID)}
 
     print(">> Extraindo KPIs...")
     for oid in all_ids:
         try:
-            info = engine.get_kpi_info(oid)
-            kpi_results.append(info)
+            layout = engine.get_object_layout(oid)
+            value_data = engine.get_kpi_value(oid)
+            meta = meta_index.get(oid) or {}
+
+            titulo = meta.get("title") or (layout.get("qMeta") or {}).get("title") or layout.get("title")
+            expr = meta.get("definition") or _guess_expression_from_layout(layout) or ""
+
+            valor = value_data.get("qText")
+            if valor is None and value_data.get("qNum") is not None:
+                valor = value_data["qNum"]
+
+            kpi_results.append(
+                {
+                    "id": oid,
+                    "title": titulo or "(KPI sem título)",
+                    "expression": expr,
+                    "value": valor,
+                    "raw_value": value_data,
+                }
+            )
         except Exception as e:
             erros.append((oid, str(e)))
 

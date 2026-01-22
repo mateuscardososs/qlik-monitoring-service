@@ -22,6 +22,11 @@ class Panel(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     file_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
     qlik_app_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    min_permission_level: Mapped[Optional[str]] = mapped_column(
+        String(16),
+        nullable=True,
+        comment="Exige nivel minimo por painel; fallback DEFAULT_MIN_PERMISSION",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

@@ -65,6 +65,36 @@ class Repo:
         stmt = select(Panel).where(Panel.id == panel_id)
         return self.session.execute(stmt).scalar_one_or_none()
 
+    def upsert_panel_object(
+        self,
+        panel_id: int,
+        object_id: str,
+        object_type: Optional[str],
+        name: Optional[str] = None,
+        position: Optional[int] = None,
+    ) -> PanelObject:
+        """Cria ou atualiza um registro de panel_object para o painel."""
+        stmt = select(PanelObject).where(
+            PanelObject.panel_id == panel_id,
+            PanelObject.object_id == object_id,
+        )
+        record = self.session.execute(stmt).scalar_one_or_none()
+        if record:
+            record.object_type = object_type
+            record.name = name
+            record.position = position
+        else:
+            record = PanelObject(
+                panel_id=panel_id,
+                object_id=object_id,
+                object_type=object_type,
+                name=name,
+                position=position,
+            )
+            self.session.add(record)
+        self.session.flush()
+        return record
+
     # ---------------------------------------------------------------------
     # HASH / SNAPSHOT
     # ---------------------------------------------------------------------
@@ -128,11 +158,16 @@ class Repo:
     def get_authorized_contacts(
         self,
         panel_id: int,
-        min_level: PermissionLevel,
+        min_level: PermissionLevel | str,
     ) -> List[Dict[str, Optional[str]]]:
         """Retorna os contactos autorizados (telefone e/ou e-mail) para um dado painel."""
+        if isinstance(min_level, PermissionLevel):
+            resolved_min = min_level
+        else:
+            resolved_min = PermissionLevel.from_string(min_level, default=PermissionLevel.NIVEL3)
+
         allowed_levels = [
-            level.value for level in PermissionLevel if level.allows(min_level)
+            level.value for level in PermissionLevel if level.allows(resolved_min)
         ]
 
         stmt = (

@@ -1,0 +1,14 @@
+﻿{
+  "panel": {"id": 1, "name": "Demo", "file_name": "Demo.qvf", "hash": "abc123"},
+  "triggered_at": "2025-01-01T00:00:00Z",
+  "hash": "abc123",
+  "sha256": "abc123",
+  "previous_snapshot": null,
+  "current_snapshot": {"manifest": []},
+  "diff": {"added": [], "removed": [], "changed": []},
+  "semantic_snapshot": null,
+  "semantic_diff": [],
+  "authorized_contacts": [
+    {"phone_e164": "+5581999990011", "email": null, "permission_level": "admin"}
+  ]
+}
