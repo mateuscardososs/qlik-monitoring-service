@@ -319,6 +319,8 @@ class QlikEngineClient:
             title = meta_def.get("title") or meta_def.get("description")
             if title:
                 return title
+        if isinstance(props.get("title"), str):
+            return props.get("title")
         return None
 
     def _extract_measure_definition(self, props: Dict[str, Any]) -> Optional[str]:
@@ -379,10 +381,30 @@ class QlikEngineClient:
             },
             handle=self._require_doc_handle(),
         )
-        items = result.get("qList", {}).get("qItems", []) or []
+        items: List[Dict[str, Any]] = []
+        if isinstance(result, dict):
+            qlist = result.get("qList")
+            if isinstance(qlist, dict):
+                items = qlist.get("qItems", []) or []
+            elif isinstance(qlist, list):
+                items = qlist
+            else:
+                logger.warning(
+                    "Formato inesperado em qList ao listar objetos",
+                    extra={"app_id": app_id, "qList_type": type(qlist).__name__},
+                )
+        elif isinstance(result, list):
+            items = result
+        else:
+            logger.warning(
+                "Formato inesperado ao listar objetos",
+                extra={"app_id": app_id, "result_type": type(result).__name__},
+            )
         objects: List[Dict[str, Any]] = []
 
         for item in items:
+            if not isinstance(item, dict):
+                continue
             qinfo = item.get("qInfo", {})
             obj_id = qinfo.get("qId")
             obj_type = qinfo.get("qType")
@@ -419,7 +441,17 @@ class QlikEngineClient:
         if self._current_app == app_id and self._doc_handle is not None:
             return
 
-        result = self._send_request("OpenDoc", {"qDocName": app_id}, handle=-1)
+        try:
+            result = self._send_request("OpenDoc", {"qDocName": app_id}, handle=-1)
+        except RuntimeError as exc:
+            if "1002" in str(exc):
+                logger.info(
+                    "App já aberto; tentando obter handle ativo",
+                    extra={"app_id": app_id},
+                )
+                result = self._send_request("GetActiveDoc", {}, handle=-1)
+            else:
+                raise
         qreturn = result.get("qReturn", {})
         handle = qreturn.get("qHandle")
         if handle is None:
@@ -518,29 +550,18 @@ class QlikEngineClient:
         return result.get("qLayout", {})
 
     # ------------------------------------------------------------------
-    # Fechamento
+    # Encerramento
     # ------------------------------------------------------------------
     def close(self) -> None:
-        """Libera recursos e fecha o WebSocket."""
-        if self._closed:
-            return
-
-        self._object_handles.clear()
-        self._doc_handle = None
-        self._current_app = None
-
+        """Fecha a conexão WebSocket, se aberta."""
         if self._ws:
             try:
                 self._ws.close()
             except Exception:
                 pass
             self._ws = None
-
         self._closed = True
+        self._current_app = None
+        self._doc_handle = None
+        self._object_handles.clear()
         logger.info("QlikEngineClient fechado")
-
-    def __enter__(self) -> "QlikEngineClient":
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close()
