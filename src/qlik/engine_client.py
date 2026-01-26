@@ -38,7 +38,7 @@ class QlikEngineSettings:
     client_cert: Optional[str]
     client_key: Optional[str]
     root_ca: Optional[str]
-    verify: bool
+    verify: boolw 
 
     @classmethod
     def from_env(cls) -> "QlikEngineSettings":
