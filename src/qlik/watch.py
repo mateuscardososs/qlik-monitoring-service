@@ -9,7 +9,7 @@ from typing import Any, Dict
 
 from dotenv import load_dotenv
 
-load_dotenv()  # carrega variáveis do .env
+load_dotenv()
 
 from configs.settings import PermissionLevel, Settings, load_settings
 from qlik.engine_client import QlikEngineClient

@@ -22,6 +22,12 @@ class Panel(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     file_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
     qlik_app_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+    # ✅ NEW: optional JSON config for per-panel engine selections/filters
+    # Example:
+    # {"selections":[{"field":"Ano","values":["2024"]},{"field":"Região","values":["Nordeste"]}]}
+    filter_config: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+
     min_permission_level: Mapped[Optional[str]] = mapped_column(
         String(16),
         nullable=True,
@@ -253,4 +259,3 @@ def init_db(database_url: str, *, echo: bool = False) -> Engine:
     engine = init_engine(database_url, echo=echo)
     create_all()
     return engine
-

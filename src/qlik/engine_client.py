@@ -38,7 +38,7 @@ class QlikEngineSettings:
     client_cert: Optional[str]
     client_key: Optional[str]
     root_ca: Optional[str]
-    verify: boolw 
+    verify: bool
 
     @classmethod
     def from_env(cls) -> "QlikEngineSettings":
@@ -356,6 +356,62 @@ class QlikEngineClient:
         return value
 
     # ------------------------------------------------------------------
+    # ✅ NOVO: Seleções por painel / cenário
+    # ------------------------------------------------------------------
+    def clear_all(self) -> None:
+        """Limpa todas as seleções do app atual (essencial entre cenários)."""
+        self._send_request("ClearAll", {}, handle=self._require_doc_handle())
+
+    def apply_selections(self, selections: List[Dict[str, Any]], *, clear_first: bool = False) -> None:
+        """
+        Aplica seleções (field + values) no app atual.
+
+        selections: [{"field": "Instância", "values": ["1G", "2G"]}, ...]
+        clear_first: se True, chama ClearAll antes de aplicar.
+        """
+        if not selections:
+            return
+
+        if clear_first:
+            self.clear_all()
+
+        doc_handle = self._require_doc_handle()
+
+        for sel in selections:
+            if not isinstance(sel, dict):
+                continue
+
+            field = sel.get("field")
+            values = sel.get("values", [])
+
+            if not field or not isinstance(values, list) or not values:
+                continue
+
+            # 1) GetField -> handle do campo
+            field_res = self._send_request(
+                "GetField",
+                {"qFieldName": field, "qStateName": "$"},
+                handle=doc_handle,
+            )
+            field_handle = field_res.get("qReturn", {}).get("qHandle")
+            if field_handle is None:
+                raise RuntimeError(f"Engine não retornou handle para o campo '{field}'")
+
+            # 2) SelectValues -> seleciona valores no campo
+            q_field_values = [{"qText": str(v)} for v in values]
+
+            # params: qFieldValues, toggleMode, softLock
+            self._send_request(
+                "SelectValues",
+                {
+                    "qFieldValues": q_field_values,
+                    "qToggleMode": False,
+                    "qSoftLock": False,
+                },
+                handle=field_handle,
+            )
+
+    # ------------------------------------------------------------------
     # Métodos públicos usados no watcher / semantic snapshot
     # ------------------------------------------------------------------
     def list_kpi_objects(self, app_id: str) -> List[Dict[str, Any]]:
@@ -422,12 +478,20 @@ class QlikEngineClient:
             except Exception as exc:  # pragma: no cover - depende da Engine
                 logger.debug("Falha ao obter propriedades de %s: %s", obj_id, exc)
 
+            value: Optional[Dict[str, Any]] = None
+            if obj_id and obj_type in {"kpi", "masterobject"}:
+                try:
+                    value = self.get_kpi_value(obj_id)
+                except Exception as exc:  # pragma: no cover - integrações externas
+                    logger.debug("Falha ao obter valor de KPI %s: %s", obj_id, exc)
+
             objects.append(
                 {
                     "id": obj_id,
                     "type": obj_type,
                     "title": title,
                     "definition": definition,
+                    "value": value,
                 }
             )
 
