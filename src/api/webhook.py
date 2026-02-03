@@ -1,12 +1,10 @@
-# webhook_gemini_whatsapp.py
+# api/webhook.py
 from __future__ import annotations
 
 import json
 import logging
 import smtplib
 from datetime import datetime, timezone
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from typing import Any, Dict, List, Optional
 
 import anyio
@@ -18,7 +16,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 from configs.settings import Settings, get_settings, load_settings
 from qlik.notification_service import WebhookNotificationService
 from qlik.panel_metrics_config import get_panel_config
-from utils.database import PanelSemanticSnapshot, get_session, init_engine
+from utils.database import Panel, PanelSemanticSnapshot, get_session, init_engine
 
 
 # ----------------------------- Logging --------------------------------- #
@@ -116,8 +114,11 @@ async def _startup() -> None:
     settings = load_settings()
     configure_logging(settings)
     if not _has_whatsapp_credentials(settings):
-        logger.info("Pulando WhatsApp (sem credenciais validas)", extra={"panel_id": "-", "panel_name": "-", "hash_prefix": "-"})
-    logger.info("Webhook inicializado", extra={"panel_id": "-", "panel_name": "-", "hash_prefix": "-" })
+        logger.info(
+            "Pulando WhatsApp (sem credenciais validas)",
+            extra={"panel_id": "-", "panel_name": "-", "hash_prefix": "-"},
+        )
+    logger.info("Webhook inicializado", extra={"panel_id": "-", "panel_name": "-", "hash_prefix": "-"})
 
 
 # ----------------------------- Schemas --------------------------------- #
@@ -186,17 +187,29 @@ def summarize_diff(diff: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def build_prompt(panel: PanelInfo, diff: Dict[str, Any], semantic_lines: Optional[list[str]] = None, extra: Optional[str] = None) -> str:
-    change_lines = summarize_diff(diff) or ["Atualizacoes internas menores (manifest ou metadados)."]
-    if semantic_lines:
-        change_lines.extend(semantic_lines)
-    formatted = "\n".join(f"- {line}" for line in change_lines)
+def build_prompt_from_insights(
+    panel: PanelInfo,
+    semantic_lines: list[str] | None,
+    extra: str | None = None,
+) -> str:
+    insights = [s.strip() for s in (semantic_lines or []) if s and str(s).strip()]
+    if not insights:
+        insights = ["Nenhum insight semântico foi informado no webhook nesta atualização."]
+
+    formatted = "\n".join(f"- {line}" for line in insights[:20])
+
     prompt = (
-        f'Voce e conciso. Produza um resumo de 1 a 3 frases sobre mudancas no painel Qlik "{panel.display_name}".\n\n'
-        f"Mudancas:\n{formatted}\n\nInstrucoes: Foque no impacto e evite detalhes tecnicos."
+        "Você é um assistente de comunicação executiva.\n"
+        f'Gere um resumo curto e claro (máx. 6 linhas) sobre o painel "{panel.display_name}".\n\n'
+        f"INSIGHTS recebidos:\n{formatted}\n\n"
+        "Regras:\n"
+        "- Escreva para público não técnico.\n"
+        "- Evite termos como CRC, hash, manifest, engine, expressão.\n"
+        "- Foque em impacto e significado do que mudou.\n"
+        "- Se houver números/percentuais nos insights, mencione-os.\n"
     )
     if extra:
-        prompt += f"\n\nInstrucoes adicionais:\n{extra}"
+        prompt += f"\nInstruções adicionais:\n{extra}"
     return prompt
 
 
@@ -215,7 +228,7 @@ async def call_gemini(prompt: str, context: dict, settings: Settings) -> str | N
     - Usa context como dict (panel_id, panel_name, hash_prefix)
     - Aceita finishReason=MAX_TOKENS como sucesso parcial
     """
-    logger = logging.getLogger("webhook")
+    logger_local = logging.getLogger("webhook")
 
     log_extra = {
         "panel_id": context.get("panel_id", "-"),
@@ -223,29 +236,20 @@ async def call_gemini(prompt: str, context: dict, settings: Settings) -> str | N
         "hash_prefix": context.get("hash_prefix", "-"),
     }
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:generateContent"
-    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:generateContent"
 
     payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt}
-                ]
-            }
-        ],
+        "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0.3,
             "topK": 40,
             "topP": 0.95,
-            "maxOutputTokens": 1024,  # pode aumentar se quiser
+            "maxOutputTokens": 1024,
         },
     }
 
     try:
-        async with httpx.AsyncClient(timeout=settings.http_timeout) as client:
+        async with httpx.AsyncClient(timeout=_http_timeout(settings)) as client:
             response = await client.post(
                 url,
                 params={"key": settings.gemini_api_key},
@@ -261,24 +265,22 @@ async def call_gemini(prompt: str, context: dict, settings: Settings) -> str | N
         parts = content.get("parts") or []
         text = "".join(p.get("text", "") for p in parts).strip()
 
-        # Se não veio nada mesmo, aí sim consideramos falha
         if not text:
-            logger.warning(
+            logger_local.warning(
                 "Gemini retornou vazio (finishReason=%s)",
                 finish_reason,
                 extra=log_extra,
             )
             return None
 
-        # MAX_TOKENS = texto cortado, mas usamos mesmo assim
         if finish_reason not in ("STOP", "MAX_TOKENS"):
-            logger.warning(
+            logger_local.warning(
                 "Gemini finalizou com motivo inesperado: %s (usando texto mesmo assim)",
                 finish_reason,
                 extra=log_extra,
             )
 
-        logger.info(
+        logger_local.info(
             "Gemini respondeu com %d caracteres (finishReason=%s)",
             len(text),
             finish_reason,
@@ -287,14 +289,11 @@ async def call_gemini(prompt: str, context: dict, settings: Settings) -> str | N
         return text
 
     except Exception as e:
-        logger.warning(
-            "Gemini falhou: %s",
-            str(e),
-            extra=log_extra,
-        )
+        logger_local.warning("Gemini falhou: %s", str(e), extra=log_extra)
         return None
 
 
+# ----------------------------- DB Helpers ------------------------------ #
 _db_ready = False
 
 
@@ -324,6 +323,22 @@ def _load_config_objects(panel_id: int, settings: Settings) -> list[dict[str, An
         session.close()
 
 
+def _load_filter_config(panel_id: int, settings: Settings) -> Dict[str, Any]:
+    """Busca filter_config do painel (JSON) para decidir cenários/filtros de email."""
+    session = _get_db_session(settings)
+    if session is None:
+        return {}
+    try:
+        panel = session.query(Panel).filter(Panel.id == panel_id).one_or_none()
+        if panel and isinstance(panel.filter_config, dict):
+            return panel.filter_config
+    except Exception:
+        return {}
+    finally:
+        session.close()
+    return {}
+
+
 def _load_semantic_snapshot_from_db(panel_id: int, settings: Settings) -> Dict[str, Any] | None:
     session = _get_db_session(settings)
     if session is None:
@@ -344,124 +359,256 @@ def _load_semantic_snapshot_from_db(panel_id: int, settings: Settings) -> Dict[s
 # ----------------------------- Helpers de email ----------------------- #
 def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[dict[str, str]]:
     """
-    Tenta extrair linhas de todos os objetos cadastrados no painel, com valores.
-    Prefere semantic_snapshot (payload ou banco). Fallback para manifest básico.
+    Extrai linhas de objetos/KPIs do painel:
+    Prioridade:
+      1) payload.semantic_snapshot
+      2) panel_semantic_snapshots (DB)
+      3) payload.current_snapshot.manifest
     """
     rows: list[dict[str, str]] = []
 
-    semantic = payload.semantic_snapshot or _load_semantic_snapshot_from_db(payload.panel.id, settings) or {}
+    # 1) Semantic snapshot (payload ou banco)
+    semantic_raw = payload.semantic_snapshot or _load_semantic_snapshot_from_db(payload.panel.id, settings) or {}
+
+    # Aceita formatos:
+    #   {"objects": {...}}
+    #   {"baseline": {...}, "scenarios": {...}}
+    #   {"scenarios": {...}}
+    #   {...} (mapeamento direto id->info)
+    filter_cfg = _load_filter_config(payload.panel.id, settings) or {}
+    prefer_filtered = bool(
+        filter_cfg.get("email_use_scenario")
+        or filter_cfg.get("email_use_filters")
+        or filter_cfg.get("email_use_filtered")
+        or (isinstance(filter_cfg.get("scenarios"), list) and filter_cfg.get("scenarios"))
+    )
+    desired_scenario = str(
+        filter_cfg.get("email_scenario")
+        or filter_cfg.get("email_scenario_name")
+        or ""
+    ).strip()
+
+    scenario_maps: list[tuple[Optional[str], dict[str, Any]]] = []
+    scenario_seen: set[str] = set()
+    if isinstance(semantic_raw, dict):
+        scenarios = semantic_raw.get("scenarios") if isinstance(semantic_raw.get("scenarios"), dict) else None
+        baseline = semantic_raw.get("baseline") if isinstance(semantic_raw.get("baseline"), dict) else None
+        objects_direct = semantic_raw.get("objects") if isinstance(semantic_raw.get("objects"), dict) else None
+
+        if prefer_filtered and scenarios:
+            # primeiro o cenário desejado (se houver), depois os demais, sem duplicar
+            ordered = []
+            if desired_scenario and desired_scenario in scenarios and isinstance(scenarios[desired_scenario], dict):
+                ordered.append((desired_scenario, scenarios[desired_scenario]))
+            for name, sc_obj in scenarios.items():
+                if name == desired_scenario:
+                    continue
+                if isinstance(sc_obj, dict):
+                    ordered.append((name, sc_obj))
+            for name, sc_obj in ordered:
+                if name in scenario_seen:
+                    continue
+                scenario_seen.add(name)
+                scenario_maps.append((name, sc_obj))
+        elif objects_direct:
+            scenario_maps.append((None, objects_direct))
+        elif baseline:
+            scenario_maps.append((None, baseline))
+        elif scenarios:
+            for name, sc_obj in scenarios.items():
+                if isinstance(sc_obj, dict):
+                    if name in scenario_seen:
+                        continue
+                    scenario_seen.add(name)
+                    scenario_maps.append((name, sc_obj))
+        else:
+            scenario_maps.append((None, semantic_raw if isinstance(semantic_raw, dict) else {}))
+    else:
+        scenario_maps.append((None, {}))
+
+    # 2) Manifest (fallback)
     manifest = (payload.current_snapshot or {}).get("manifest") or []
-    manifest_by_id = {m.get("id"): m for m in manifest if isinstance(m, dict) and m.get("id")}
+    manifest_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(manifest, list):
+        for m in manifest:
+            if isinstance(m, dict) and m.get("id"):
+                manifest_by_id[str(m["id"]).strip()] = m
+
+    def _norm(x: Any) -> str:
+        return str(x or "").strip()
 
     def _value_text(raw: Any) -> str:
-        if isinstance(raw, dict):
-            inner = raw.get("value", raw)
-            if isinstance(inner, dict):
-                return str(inner.get("qText") or inner.get("qNum") or inner.get("value") or "-")
-            return str(inner or "-")
+        """
+        Converte valores do snapshot para texto.
+        Aceita:
+          - {"qText": "..."} / {"qNum": 123}
+          - {"value": {"qText":...}} / {"value": "..."}
+          - números/strings
+        """
         if raw is None:
-            return "-"
-        return str(raw)
+            return "Sem leitura"
 
-    # Prioriza os objetos cadastrados no banco
-    config_objects = _load_config_objects(payload.panel.id, settings)
-    if config_objects:
+        if isinstance(raw, dict):
+            # se vier embrulhado
+            if "value" in raw:
+                raw = raw.get("value")
+
+            if isinstance(raw, dict):
+                # padrões Qlik
+                if raw.get("qText") not in (None, ""):
+                    return str(raw.get("qText"))
+                if raw.get("qNum") not in (None, ""):
+                    return str(raw.get("qNum"))
+                # genérico
+                if raw.get("text") not in (None, ""):
+                    return str(raw.get("text"))
+                if raw.get("label") not in (None, ""):
+                    return str(raw.get("label"))
+                if raw.get("result") not in (None, ""):
+                    return str(raw.get("result"))
+                if raw.get("value") not in (None, ""):
+                    return str(raw.get("value"))
+
+            # se for dict estranho, tenta serializar curto
+            try:
+                s = json.dumps(raw, ensure_ascii=False)
+                return s if len(s) <= 120 else "Sem leitura"
+            except Exception:
+                return "Sem leitura"
+
+        # primitives
+        txt = str(raw).strip()
+        return txt if txt else "Sem leitura"
+
+    def _get_semantic_info(sem_map: dict[str, Any], obj_id: str, name: str) -> dict[str, Any] | None:
+        """Tenta achar no semantic por id e por name (normalizado)."""
+        oid = _norm(obj_id)
+        nm = _norm(name)
+
+        # por id direto
+        if oid and oid in sem_map and isinstance(sem_map.get(oid), dict):
+            return sem_map[oid]
+
+        # por name direto
+        if nm and nm in sem_map and isinstance(sem_map.get(nm), dict):
+            return sem_map[nm]
+
+        # tenta variações: lower
+        if oid and oid.lower() in sem_map and isinstance(sem_map.get(oid.lower()), dict):
+            return sem_map[oid.lower()]
+        if nm and nm.lower() in sem_map and isinstance(sem_map.get(nm.lower()), dict):
+            return sem_map[nm.lower()]
+
+        return None
+
+    # Prioriza o cadastro do banco (panel_objects)
+    config_objects = _load_config_objects(payload.panel.id, settings) or []
+
+    def _append_rows_from_semantic(sem_map: dict[str, Any], scenario_label: Optional[str]) -> None:
+        if not config_objects:
+            return
         seen: set[str] = set()
         for obj in config_objects:
-            obj_id = obj.get("id") or obj.get("object_id")
-            name = obj.get("name") or obj_id or "-"
-            info = semantic.get(name) if isinstance(semantic, dict) else None
-            if isinstance(semantic, dict) and info is None and obj_id:
-                info = semantic.get(obj_id)
-            info = info or {}
-            raw_value = info.get("value") or info.get("layout") or info
-            manifest_entry = manifest_by_id.get(obj_id)
-            expr_text = "-"
-            if isinstance(info, dict):
-                expr_text = str(info.get("expression") or "-")
-            if expr_text == "-" and manifest_entry:
-                expr_text = str(manifest_entry.get("definition") or "-")
+            obj_id = _norm(obj.get("object_id") or obj.get("id"))
+            name = _norm(obj.get("name") or obj_id or "-")
+
+            info = _get_semantic_info(sem_map, obj_id, name) or {}
+
+            # tenta fallback no manifest
+            manifest_entry = manifest_by_id.get(obj_id) or manifest_by_id.get(name)
+
+            expr_text = "Sem leitura"
+            raw_value: Any = None
+
+            if isinstance(info, dict) and info:
+                expr_text = _norm(info.get("expression") or info.get("definition") or info.get("expr")) or "Sem leitura"
+                raw_value = info.get("value") if "value" in info else info.get("layout") or info.get("result")
+
+            if (not raw_value or _value_text(raw_value) == "Sem leitura") and manifest_entry:
+                if expr_text == "Sem leitura":
+                    expr_text = _norm(manifest_entry.get("definition")) or "Sem leitura"
+                raw_value = manifest_entry.get("value")
+
             value_text = _value_text(raw_value)
-            if value_text == "-" and manifest_entry:
-                value_text = str(manifest_entry.get("value") or "-")
+            title = name if not scenario_label else f"{name} ({scenario_label})"
+
             rows.append(
                 {
-                    "id": str(obj_id or name),
-                    "title": str(name),
+                    "id": obj_id or name,
+                    "title": title,
                     "expression": expr_text,
                     "value": value_text,
                 }
             )
+            # marca tanto o id quanto o nome para evitar duplicar na varredura de extras
             if obj_id:
-                seen.add(str(obj_id))
-            seen.add(str(name))
+                seen.add(obj_id)
+            if name:
+                seen.add(name)
 
-        # adiciona quaisquer outras entradas semânticas que não estavam na config
-        if isinstance(semantic, dict):
-            for name, info in semantic.items():
-                if str(name) in seen:
-                    continue
-                raw_value = info.get("value") if isinstance(info, dict) else info
-                manifest_entry = manifest_by_id.get(name)
-                expr_text = str(info.get("expression") or "-") if isinstance(info, dict) else "-"
-                if expr_text == "-" and manifest_entry:
-                    expr_text = str(manifest_entry.get("definition") or "-")
-                value_text = _value_text(raw_value)
-                if value_text == "-" and manifest_entry:
-                    value_text = str(manifest_entry.get("value") or "-")
-                rows.append(
-                    {
-                        "id": str(name),
-                        "title": str(info.get("title") or info.get("name") or name) if isinstance(info, dict) else str(name),
-                        "expression": expr_text,
-                        "value": value_text,
-                    }
-                )
+        # adiciona entradas semânticas extras que não estavam no config (se vierem com title)
+        for k, v in (sem_map or {}).items():
+            kk = _norm(k)
+            if not kk or kk in seen:
+                continue
+            if not isinstance(v, dict):
+                continue
+            title_base = _norm(v.get("title") or v.get("name") or kk)
+            title = title_base if not scenario_label else f"{title_base} ({scenario_label})"
+            value_text = _value_text(v.get("value") or v.get("result"))
+            expr_text = _norm(v.get("expression") or v.get("definition") or v.get("expr")) or "Sem leitura"
+            rows.append({"id": kk, "title": title, "expression": expr_text, "value": value_text})
+            # evita duplicar se houver mais de uma key representando o mesmo indicador
+            seen.add(kk)
+
+    for label, sem_map in scenario_maps:
+        if isinstance(sem_map, dict) and sem_map:
+            _append_rows_from_semantic(sem_map, label)
 
     if rows:
         return rows
 
-    # fallback: manifest do snapshot atual (usado quando não temos semântico)
-    for entry in manifest:
-        if not isinstance(entry, dict):
-            continue
-        obj_id = entry.get("id")
-        if not obj_id:
-            continue  # ignora manifest de arquivos QVF (sem id de objeto)
-        rows.append(
-            {
-                "id": str(obj_id),
-                "title": str(entry.get("title") or obj_id),
-                "expression": str(entry.get("definition") or "-"),
-                "value": str(entry.get("value") or "-"),
-            }
-        )
+    # Fallback final: usa manifest puro
+    if isinstance(manifest, list):
+        for entry in manifest:
+            if not isinstance(entry, dict):
+                continue
+            obj_id = _norm(entry.get("id"))
+            if not obj_id:
+                continue
+            rows.append(
+                {
+                    "id": obj_id,
+                    "title": _norm(entry.get("title") or obj_id),
+                    "expression": _norm(entry.get("definition")) or "Sem leitura",
+                    "value": _value_text(entry.get("value")),
+                }
+            )
+
     return rows
 
 
-def _render_objects_table(rows: list[dict[str, str]]) -> str:
-    """Gera HTML de tabela simples para os objetos/KPIs."""
+def _render_objects_table_simple(rows: list[dict[str, str]]) -> str:
+    """Gera HTML de tabela simples com Indicador e Valor (formato executivo)."""
     header = """
     <table style="border-collapse:collapse; width:100%; margin-top:12px; font-family:Arial, Helvetica, sans-serif; font-size:14px;">
       <thead>
         <tr style="background:#f7f7f7; border:1px solid #ddd;">
-          <th style="padding:6px 8px; border:1px solid #ddd; text-align:left;">Objeto</th>
-          <th style="padding:6px 8px; border:1px solid #ddd; text-align:left;">Título</th>
-          <th style="padding:6px 8px; border:1px solid #ddd; text-align:left;">Expressão</th>
-          <th style="padding:6px 8px; border:1px solid #ddd; text-align:left;">Valor</th>
+          <th style="padding:8px 10px; border:1px solid #ddd; text-align:left;">Indicador</th>
+          <th style="padding:8px 10px; border:1px solid #ddd; text-align:right;">Valor</th>
         </tr>
       </thead>
       <tbody>
     """
     body_rows = []
     for r in rows:
+        title = (r.get("title") or "-").replace("<", "&lt;").replace(">", "&gt;")
+        value = (r.get("value") or "Sem leitura").replace("<", "&lt;").replace(">", "&gt;")
         body_rows.append(
             f"""
         <tr>
-          <td style="padding:6px 8px; border:1px solid #ddd; font-family:monospace;">{r.get("id","-")}</td>
-          <td style="padding:6px 8px; border:1px solid #ddd;">{r.get("title","-")}</td>
-          <td style="padding:6px 8px; border:1px solid #ddd; font-family:monospace;">{r.get("expression","-")}</td>
-          <td style="padding:6px 8px; border:1px solid #ddd; text-align:right;">{r.get("value","-")}</td>
+          <td style="padding:8px 10px; border:1px solid #ddd;">{title}</td>
+          <td style="padding:8px 10px; border:1px solid #ddd; text-align:right;"><strong>{value}</strong></td>
         </tr>
         """
         )
@@ -492,9 +639,7 @@ async def _post_whatsapp(
     context: Dict[str, Any],
     settings: Settings,
 ) -> httpx.Response:
-    endpoint = (
-        f"{settings.meta_api_base.rstrip('/')}/{settings.meta_api_version}/{settings.meta_phone_number_id}/messages"
-    )
+    endpoint = f"{settings.meta_api_base.rstrip('/')}/{settings.meta_api_version}/{settings.meta_phone_number_id}/messages"
     async with httpx.AsyncClient(timeout=_http_timeout(settings)) as client:
         response = await client.post(endpoint, headers=headers, json=payload)
         if response.status_code in {429, 500, 502, 503, 504}:
@@ -525,10 +670,7 @@ async def send_whatsapp_template(
             "name": settings.whatsapp_template_name,
             "language": {"code": settings.whatsapp_template_lang},
             "components": [
-                {
-                    "type": "body",
-                    "parameters": [{"type": "text", "text": value} for value in vars_list],
-                }
+                {"type": "body", "parameters": [{"type": "text", "text": value} for value in vars_list]}
             ],
         },
     }
@@ -543,9 +685,7 @@ async def send_whatsapp_template(
         logger.info("Template WhatsApp enviado", extra=log_context)
         return {"status": "ok", "id": message_id, "http": response.status_code}
     except httpx.HTTPStatusError as exc:
-        logger.error(
-            "Erro HTTP ao enviar template WhatsApp: %s", exc.response.text[:256], extra=log_context
-        )
+        logger.error("Erro HTTP ao enviar template WhatsApp: %s", exc.response.text[:256], extra=log_context)
         return {"status": "error", "error": str(exc), "http": exc.response.status_code, "response": exc.response.text}
     except httpx.RequestError as exc:
         logger.error("Erro de rede WhatsApp template: %s", str(exc), extra=log_context)
@@ -571,18 +711,11 @@ async def send_whatsapp_text(
         logger.info("Pulando WhatsApp (sem credenciais validas)", extra=log_context)
         return {"status": "skipped_missing_whatsapp_credentials"}
 
-    body_text = (
-        f"Update: *{panel_name}*\n\nMudancas:\n{top3}\n\nResumo:\n{resumo}\n\nHash:{hash_curto} | {ts_local}"
-    )
+    body_text = f"Update: *{panel_name}*\n\nMudancas:\n{top3}\n\nResumo:\n{resumo}\n\nHash:{hash_curto} | {ts_local}"
     if len(body_text) > 4096:
         body_text = f"{body_text[:4090]}..."
 
-    payload = {
-        "messaging_product": "whatsapp",
-        "to": to_e164,
-        "type": "text",
-        "text": {"body": body_text},
-    }
+    payload = {"messaging_product": "whatsapp", "to": to_e164, "type": "text", "text": {"body": body_text}}
 
     try:
         logger.info("Enviando texto WhatsApp", extra=log_context)
@@ -594,9 +727,7 @@ async def send_whatsapp_text(
         logger.info("Texto WhatsApp enviado", extra=log_context)
         return {"status": "ok", "id": message_id, "http": response.status_code}
     except httpx.HTTPStatusError as exc:
-        logger.error(
-            "Erro HTTP ao enviar texto WhatsApp: %s", exc.response.text[:256], extra=log_context
-        )
+        logger.error("Erro HTTP ao enviar texto WhatsApp: %s", exc.response.text[:256], extra=log_context)
         return {"status": "error", "error": str(exc), "http": exc.response.status_code, "response": exc.response.text}
     except httpx.RequestError as exc:
         logger.error("Erro de rede WhatsApp texto: %s", str(exc), extra=log_context)
@@ -615,18 +746,10 @@ async def send_email_notification(
     settings: Settings,
 ) -> Dict[str, Any]:
     log_context = {**context, "email": to_email}
-    if not all(
-        [
-            settings.smtp_host,
-            settings.smtp_username,
-            settings.smtp_password,
-            settings.email_from_address,
-        ]
-    ):
+    if not all([settings.smtp_host, settings.smtp_username, settings.smtp_password, settings.email_from_address]):
         logger.warning("Configuracao SMTP incompleta, email ignorado", extra=log_context)
         return {"status": "skipped_smtp_config"}
 
-    # >>> IMPORTANTE: esta função é SINCRONA e roda em threadpool
     def _send_email_sync(
         to_email: str,
         subject: str,
@@ -656,10 +779,7 @@ async def send_email_notification(
                 if settings.smtp_use_tls:
                     server.starttls(context=ctx)
                     server.ehlo()
-                logger_local.info(
-                    "Autenticando SMTP",
-                    extra={**log_ctx, "email_login": settings.smtp_username},
-                )
+                logger_local.info("Autenticando SMTP", extra={**log_ctx, "email_login": settings.smtp_username})
                 server.login(settings.smtp_username, settings.smtp_password)
                 logger_local.info("Enviando email", extra=log_ctx)
                 server.sendmail(settings.email_from_address, [to_email], msg.as_string())
@@ -679,10 +799,7 @@ async def send_email_notification(
             logger_local.error("Erro inesperado no envio SMTP: %s", str(exc), extra=log_ctx, exc_info=True)
             return {"status": "error", "error": "unexpected", "details": str(exc)}
 
-    # roda a função síncrona no threadpool
-    return await anyio.to_thread.run_sync(
-        _send_email_sync, to_email, subject, body_html, log_context, settings
-    )
+    return await anyio.to_thread.run_sync(_send_email_sync, to_email, subject, body_html, log_context, settings)
 
 
 # ----------------------------- Endpoints -------------------------------- #
@@ -707,16 +824,11 @@ async def enviar(
     panel = payload.panel
     panel_name = panel.display_name
     hash_hex = panel.hash or payload.sha256 or ""
-    context = {"panel_id": panel.id, "panel_name": panel_name, "hash_prefix": hash_hex[:7] or "-"}
+    context = {"panel_id": panel.id, "panel_name": panel_name, "hash_prefix": (hash_hex[:7] or "-")}
     logger.info("Processando notificacao", extra=context)
 
-    prompt = build_prompt(panel, payload.diff, payload.semantic_diff, payload.instrucoes)
-    try:
-        resumo = await call_gemini(prompt, context, settings)
-    except Exception as exc:
-        logger.warning("Gemini falhou: %s", str(exc), extra=context)
-        resumo = ""
-
+    prompt = build_prompt_from_insights(panel, payload.semantic_diff, payload.instrucoes)
+    resumo = await call_gemini(prompt, context, settings)
     if not resumo:
         resumo = f"Alteracoes recentes registradas para {panel_name}. Consulte o diff detalhado."
 
@@ -741,7 +853,8 @@ async def enviar(
     deliveries: List[Dict[str, Any]] = []
     for contact in contacts:
         results: Dict[str, Any] = {}
-        # WhatsApp (pula se sem credenciais)
+
+        # WhatsApp
         if contact.phone_e164 and wa_ok:
             template_vars = [panel_name, top_lines, resumo[:900], hash_curto, ts_local]
             template_result = await send_whatsapp_template(contact.phone_e164, template_vars, context, settings)
@@ -757,24 +870,24 @@ async def enviar(
         # Email
         if contact.email:
             subject = f"Update: {panel_name}"
+
             object_rows = _extract_object_rows(payload, settings)
-            objects_table = _render_objects_table(object_rows) if object_rows else ""
-            objects_section = f"<h2>KPIs / Objetos</h2>{objects_table}" if objects_table else ""
+            objects_table = _render_objects_table_simple(object_rows) if object_rows else ""
+            objects_section = f"<h2>Indicadores do painel</h2>{objects_table}" if objects_table else ""
+
             body_html = (
                 "<html><body>"
-                f"<p>Atualizacao para <strong>{panel_name}</strong>.</p>"
+                f"<p>Segue uma atualização do painel <strong>{panel_name}</strong>.</p>"
                 f"<h2>Resumo</h2><p>{resumo.replace(chr(10), '<br>')}</p>"
                 f"{objects_section}"
-                f"<h2>Detalhes</h2><pre>{top_lines}</pre>"
-                f"<hr><p><small>Hash: {hash_curto} | {ts_local}</small></p>"
+                f"<h2>O que mudou (insights recebidos)</h2><pre>{top_lines}</pre>"
+                f"<hr><p><small>Referência: {hash_curto} | {ts_local}</small></p>"
                 "</body></html>"
             )
             results["email"] = await send_email_notification(contact.email, subject, body_html, context, settings)
 
         if results:
-            deliveries.append(
-                {"contact_info": {"phone": contact.phone_e164, "email": contact.email}, "results": results}
-            )
+            deliveries.append({"contact_info": {"phone": contact.phone_e164, "email": contact.email}, "results": results})
 
     logger.info("Processamento concluido", extra=context)
     return {
@@ -785,7 +898,6 @@ async def enviar(
     }
 
 
-if __name__ == "__main__":  # pragma: no cover - execução manual
+if __name__ == "__main__":  # pragma: no cover
     import uvicorn
-
     uvicorn.run("api.webhook:app", host="127.0.0.1", port=8001, reload=False)

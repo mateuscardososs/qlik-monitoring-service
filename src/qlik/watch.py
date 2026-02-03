@@ -16,6 +16,8 @@ from qlik.engine_client import QlikEngineClient
 from qlik.notification_service import WebhookNotificationService
 from qlik.payload_builder import build_webhook_payload
 from qlik.qlik_client import build_check_result_from_engine_snapshot
+from qlik.semantic_snapshot import capture_semantic_snapshot
+from qlik.semantic_diff import compute_semantic_diff
 from qlik.scanner import _get_authorized_contacts
 from utils.repo import Repo
 from utils.database import get_session, init_engine
@@ -41,6 +43,7 @@ def _snapshot_from_engine(engine: QlikEngineClient, app_id: str) -> Dict[str, An
                 "type": obj.get("type"),
                 "title": obj.get("title"),
                 "definition": obj.get("definition"),
+                "value": obj.get("value"),
             }
         )
 
@@ -132,6 +135,33 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                 )
                 continue
 
+            # Captura snapshot semântico (baseline + cenários) para usar filtros no email
+            semantic_snapshot = None
+            semantic_diff = None
+            engine_sem = None
+            try:
+                previous_semantic = repo.get_semantic_snapshot(panel.id)
+                engine_sem = QlikEngineClient(settings)
+                semantic_snapshot = capture_semantic_snapshot(panel.id, engine_sem)
+                if semantic_snapshot:
+                    semantic_diff = compute_semantic_diff(previous_semantic, semantic_snapshot)
+                    repo.upsert_semantic_snapshot(panel.id, semantic_snapshot)
+            except Exception as exc:
+                logger.warning(
+                    "Falha ao capturar snapshot semantico (filtros)",
+                    extra={
+                        "panel_id": panel.id,
+                        "panel_name": panel.name,
+                        "error": str(exc),
+                    },
+                )
+            finally:
+                if engine_sem:
+                    try:
+                        engine_sem.close()
+                    except Exception:
+                        pass
+
             check_result = build_check_result_from_engine_snapshot(
                 session=repo.session,
                 panel_id=panel.id,
@@ -173,6 +203,8 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
             payload = build_webhook_payload(
                 check_result,
                 authorized_contacts,
+                semantic_snapshot=semantic_snapshot,
+                semantic_diff=semantic_diff,
             )
 
             logger.info(

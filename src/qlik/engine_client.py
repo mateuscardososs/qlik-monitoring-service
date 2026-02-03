@@ -7,6 +7,7 @@ import ssl
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlencode
 
 import pandas as pd
 from websocket import WebSocket, WebSocketTimeoutException, create_connection
@@ -28,17 +29,24 @@ def _clean_path(path: Optional[str]) -> Optional[str]:
 
 @dataclass
 class QlikEngineSettings:
-    """Configuração básica para falar com a Qlik Engine."""
+    """Configuração básica para falar com a Qlik Engine (QIX)."""
 
     host: str
     port: int
     secure: bool
+
+    # auth via header X-Qlik-User (em ambientes com proxy/virtual proxy)
     user_directory: Optional[str]
     user_id: Optional[str]
+
+    # certificados (mTLS) típico do 4747
     client_cert: Optional[str]
     client_key: Optional[str]
     root_ca: Optional[str]
     verify: bool
+
+    # opcional: xrfkey (útil para alguns proxies / endpoints)
+    xrfkey: Optional[str]
 
     @classmethod
     def from_env(cls) -> "QlikEngineSettings":
@@ -48,10 +56,13 @@ class QlikEngineSettings:
 
         user_directory = os.getenv("QLIK_USER_DIRECTORY")
         user_id = os.getenv("QLIK_USER_ID")
+
         client_cert = os.getenv("QLIK_CLIENT_CERT")
         client_key = os.getenv("QLIK_CLIENT_KEY")
         root_ca = os.getenv("QLIK_ROOT_CERT") or os.getenv("QLIK_ROOT_CA")
         verify = _to_bool(os.getenv("QLIK_VERIFY_CERT"), default=False)
+
+        xrfkey = os.getenv("QLIK_XRFKEY") or os.getenv("QLIK_ENGINE_XRFKEY")
 
         return cls(
             host=host,
@@ -63,14 +74,14 @@ class QlikEngineSettings:
             client_key=client_key,
             root_ca=root_ca,
             verify=verify,
+            xrfkey=xrfkey,
         )
 
     @classmethod
     def from_settings(cls, settings: Any) -> "QlikEngineSettings":
-        """Cria configuração a partir do objeto Settings do app."""
         host = getattr(settings, "qlik_host", None) or "localhost"
         port = int(getattr(settings, "qlik_port", 4747))
-        secure = True  # default para ws seguro
+        secure = True
         verify = bool(getattr(settings, "qlik_verify_cert", False))
 
         return cls(
@@ -83,15 +94,13 @@ class QlikEngineSettings:
             client_key=getattr(settings, "qlik_client_key", None),
             root_ca=getattr(settings, "qlik_root_cert", None),
             verify=verify,
+            xrfkey=getattr(settings, "qlik_xrfkey", None),
         )
 
 
 class QlikEngineClient:
     """
-    Cliente real para a Qlik Engine API (QIX) via WebSocket.
-
-    Mantém interface compatível com o stub anterior utilizada pelo watcher e pelo
-    semantic_snapshot, mas agora executa chamadas reais na Engine.
+    Cliente real para Qlik Engine API (QIX) via WebSocket.
     """
 
     VISUAL_TYPES = [
@@ -123,12 +132,14 @@ class QlikEngineClient:
     ):
         if isinstance(settings, QlikEngineSettings):
             self.settings = settings
+            timeout_base = None
         else:
             self.settings = QlikEngineSettings.from_settings(settings)
+            timeout_base = settings
 
         self._objects_provider = objects_provider
         self._wire_logging = bool(wire_logging)
-        self._timeout = float(request_timeout or getattr(settings, "http_timeout", 45.0) or 45.0)
+        self._timeout = float(request_timeout or getattr(timeout_base, "http_timeout", 45.0) or 45.0)
 
         self._closed = False
         self._current_app: Optional[str] = None
@@ -148,35 +159,42 @@ class QlikEngineClient:
             },
         )
 
-    # ------------------------------------------------------------------
-    # Factories
-    # ------------------------------------------------------------------
     @classmethod
     def from_env(cls) -> "QlikEngineClient":
-        """Factory usada pelo watcher: lê variáveis de ambiente e cria o cliente."""
         return cls(QlikEngineSettings.from_env())
 
-    # ------------------------------------------------------------------
-    # Utilidades internas
-    # ------------------------------------------------------------------
+    # -----------------------------
+    # Internals
+    # -----------------------------
     def _build_ws_url(self) -> str:
         scheme = "wss" if self.settings.secure else "ws"
-        return f"{scheme}://{self.settings.host}:{self.settings.port}/app/engineData"
+        base = f"{scheme}://{self.settings.host}:{self.settings.port}/app/engineData"
+
+        # alguns ambientes exigem xrfkey no querystring (ou aceitam)
+        if self.settings.xrfkey:
+            qs = urlencode({"xrfkey": self.settings.xrfkey})
+            return f"{base}?{qs}"
+        return base
 
     def _build_headers(self) -> List[str]:
         headers: List[str] = []
+
         if self.settings.user_directory and self.settings.user_id:
             headers.append(
-                f"X-Qlik-User: UserDirectory={self.settings.user_directory};"
-                f"UserId={self.settings.user_id}"
+                f"X-Qlik-User: UserDirectory={self.settings.user_directory};UserId={self.settings.user_id}"
             )
-        # A Qlik Sense costuma validar Origin; usamos o host configurado.
+
+        # se usar xrfkey, alguns proxies pedem header também
+        if self.settings.xrfkey:
+            headers.append(f"X-Qlik-Xrfkey: {self.settings.xrfkey}")
+
         origin_host = self.settings.host or "localhost"
         headers.append(f"Origin: https://{origin_host}")
         return headers
 
     def _build_sslopt(self) -> Dict[str, Any]:
         sslopt: Dict[str, Any] = {}
+
         client_cert = _clean_path(self.settings.client_cert)
         client_key = _clean_path(self.settings.client_key)
         root_ca = _clean_path(self.settings.root_ca)
@@ -247,7 +265,6 @@ class QlikEngineClient:
                     raise RuntimeError(f"Qlik Engine error {err.get('code')}: {err.get('message')}")
                 return message.get("result", {})
 
-            # Eventos assíncronos são ignorados, mas mantidos no log para diagnóstico.
             if message.get("method"):
                 logger.debug("Evento QIX recebido e ignorado: %s", message.get("method"))
 
@@ -269,7 +286,7 @@ class QlikEngineClient:
         }
         serialized = json.dumps(payload, default=str)
         self._log_wire(">>", serialized)
-        assert self._ws is not None  # para type checkers
+        assert self._ws is not None
         self._ws.send(serialized)
         return self._wait_for_response(msg_id)
 
@@ -356,18 +373,16 @@ class QlikEngineClient:
         return value
 
     # ------------------------------------------------------------------
-    # ✅ NOVO: Seleções por painel / cenário
+    # ✅ Seleções
     # ------------------------------------------------------------------
     def clear_all(self) -> None:
-        """Limpa todas as seleções do app atual (essencial entre cenários)."""
+        """Limpa todas as seleções do app atual."""
         self._send_request("ClearAll", {}, handle=self._require_doc_handle())
 
     def apply_selections(self, selections: List[Dict[str, Any]], *, clear_first: bool = False) -> None:
         """
-        Aplica seleções (field + values) no app atual.
-
-        selections: [{"field": "Instância", "values": ["1G", "2G"]}, ...]
-        clear_first: se True, chama ClearAll antes de aplicar.
+        Aplica seleções no app atual.
+        selections: [{"field": "Instância", "values": ["1G"]}, ...]
         """
         if not selections:
             return
@@ -387,7 +402,6 @@ class QlikEngineClient:
             if not field or not isinstance(values, list) or not values:
                 continue
 
-            # 1) GetField -> handle do campo
             field_res = self._send_request(
                 "GetField",
                 {"qFieldName": field, "qStateName": "$"},
@@ -397,27 +411,18 @@ class QlikEngineClient:
             if field_handle is None:
                 raise RuntimeError(f"Engine não retornou handle para o campo '{field}'")
 
-            # 2) SelectValues -> seleciona valores no campo
             q_field_values = [{"qText": str(v)} for v in values]
 
-            # params: qFieldValues, toggleMode, softLock
             self._send_request(
                 "SelectValues",
-                {
-                    "qFieldValues": q_field_values,
-                    "qToggleMode": False,
-                    "qSoftLock": False,
-                },
+                {"qFieldValues": q_field_values, "qToggleMode": False, "qSoftLock": False},
                 handle=field_handle,
             )
 
     # ------------------------------------------------------------------
-    # Métodos públicos usados no watcher / semantic snapshot
+    # Públicos
     # ------------------------------------------------------------------
     def list_kpi_objects(self, app_id: str) -> List[Dict[str, Any]]:
-        """
-        Retorna lista real de objetos visuais (KPIs e gráficos).
-        """
         if self._closed:
             logger.warning("list_kpi_objects chamado com cliente fechado", extra={"app_id": app_id})
             return []
@@ -437,6 +442,7 @@ class QlikEngineClient:
             },
             handle=self._require_doc_handle(),
         )
+
         items: List[Dict[str, Any]] = []
         if isinstance(result, dict):
             qlist = result.get("qList")
@@ -444,20 +450,10 @@ class QlikEngineClient:
                 items = qlist.get("qItems", []) or []
             elif isinstance(qlist, list):
                 items = qlist
-            else:
-                logger.warning(
-                    "Formato inesperado em qList ao listar objetos",
-                    extra={"app_id": app_id, "qList_type": type(qlist).__name__},
-                )
         elif isinstance(result, list):
             items = result
-        else:
-            logger.warning(
-                "Formato inesperado ao listar objetos",
-                extra={"app_id": app_id, "result_type": type(result).__name__},
-            )
-        objects: List[Dict[str, Any]] = []
 
+        objects: List[Dict[str, Any]] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -475,30 +471,22 @@ class QlikEngineClient:
                 definition = self._extract_measure_definition(props)
                 if not title:
                     title = self._extract_title_from_properties(props)
-            except Exception as exc:  # pragma: no cover - depende da Engine
+            except Exception as exc:
                 logger.debug("Falha ao obter propriedades de %s: %s", obj_id, exc)
 
             value: Optional[Dict[str, Any]] = None
             if obj_id and obj_type in {"kpi", "masterobject"}:
                 try:
                     value = self.get_kpi_value(obj_id)
-                except Exception as exc:  # pragma: no cover - integrações externas
+                except Exception as exc:
                     logger.debug("Falha ao obter valor de KPI %s: %s", obj_id, exc)
 
             objects.append(
-                {
-                    "id": obj_id,
-                    "type": obj_type,
-                    "title": title,
-                    "definition": definition,
-                    "value": value,
-                }
+                {"id": obj_id, "type": obj_type, "title": title, "definition": definition, "value": value}
             )
-
         return objects
 
     def open_doc(self, app_id: str) -> None:
-        """Abre app na Engine (mantém handle para operações subsequentes)."""
         if self._closed:
             raise RuntimeError("Cliente já foi fechado.")
 
@@ -509,13 +497,11 @@ class QlikEngineClient:
             result = self._send_request("OpenDoc", {"qDocName": app_id}, handle=-1)
         except RuntimeError as exc:
             if "1002" in str(exc):
-                logger.info(
-                    "App já aberto; tentando obter handle ativo",
-                    extra={"app_id": app_id},
-                )
+                logger.info("App já aberto; tentando obter handle ativo", extra={"app_id": app_id})
                 result = self._send_request("GetActiveDoc", {}, handle=-1)
             else:
                 raise
+
         qreturn = result.get("qReturn", {})
         handle = qreturn.get("qHandle")
         if handle is None:
@@ -528,7 +514,6 @@ class QlikEngineClient:
         logger.info("App aberto na Engine", extra={"app_id": app_id, "doc_handle": handle})
 
     def evaluate_ex(self, expression_id: str) -> Dict[str, Any]:
-        """Avalia uma expressão Qlik."""
         result = self._send_request(
             "EvaluateEx",
             {"qExpression": expression_id},
@@ -537,7 +522,6 @@ class QlikEngineClient:
         return result.get("qValue", {})
 
     def get_kpi_value(self, object_id: str) -> Dict[str, Any]:
-        """Retorna valor atual do KPI."""
         handle = self._get_object_handle(object_id)
         layout = self.get_object_layout(object_id)
 
@@ -569,16 +553,11 @@ class QlikEngineClient:
         return value
 
     def get_object_layout(self, object_id: str) -> Dict[str, Any]:
-        """Retorna layout JSON do objeto."""
         handle = self._get_object_handle(object_id)
         result = self._send_request("GetLayout", {}, handle=handle)
         return result.get("qLayout", {})
 
-    # ------------------------------------------------------------------
-    # Métodos auxiliares usados por scripts/tests manuais
-    # ------------------------------------------------------------------
     def get_kpi_info(self, object_id: str) -> Dict[str, Any]:
-        """Retorna título, expressão e valor de um KPI."""
         props = self._get_object_properties(object_id)
         layout = self.get_object_layout(object_id)
         value = self.get_kpi_value(object_id)
@@ -603,27 +582,22 @@ class QlikEngineClient:
         }
 
     def get_app_list(self) -> pd.DataFrame:
-        """Obtém lista de apps acessíveis na Engine."""
         result = self._send_request("GetDocList", {}, handle=-1)
         apps = result.get("qDocList", []) or []
         return pd.DataFrame(apps)
 
     def get_layout(self) -> Dict[str, Any]:
-        """Retorna layout do app aberto (atalho para GetAppLayout)."""
         result = self._send_request("GetAppLayout", {}, handle=self._require_doc_handle())
         return result.get("qLayout", {})
 
-    # ------------------------------------------------------------------
-    # Encerramento
-    # ------------------------------------------------------------------
     def close(self) -> None:
-        """Fecha a conexão WebSocket, se aberta."""
         if self._ws:
             try:
                 self._ws.close()
             except Exception:
                 pass
             self._ws = None
+
         self._closed = True
         self._current_app = None
         self._doc_handle = None
