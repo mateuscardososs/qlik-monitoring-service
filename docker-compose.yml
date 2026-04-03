@@ -1,0 +1,47 @@
+version: "3.9"
+
+x-qvf-volume: &qvf-volume
+  type: bind
+  source: ${QVF_HOST_PATH:-./qvf}
+  target: /app/qvf
+  read_only: true
+
+services:
+  webhook:
+    build:
+      context: .
+      dockerfile: Dockerfile.webhook
+    container_name: webhook
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    volumes:
+      - sqlite_data:/data
+      - *qvf-volume
+    restart: unless-stopped
+
+  scanner:
+    build:
+      context: .
+      dockerfile: Dockerfile.scanner
+    container_name: scanner
+    environment:
+      - WEBHOOK_URL=http://webhook:8000/enviar
+    env_file:
+      - .env
+    depends_on:
+      webhook:
+        condition: service_healthy
+    volumes:
+      - sqlite_data:/data
+      - *qvf-volume
+    restart: unless-stopped
+
+volumes:
+  sqlite_data:

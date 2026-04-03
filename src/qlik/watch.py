@@ -1,0 +1,283 @@
+# qlik/watch.py
+from __future__ import annotations
+
+import logging
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from configs.settings import PermissionLevel, Settings, load_settings
+from qlik.engine_client import QlikEngineClient
+from qlik.notification_service import WebhookNotificationService
+from qlik.payload_builder import build_webhook_payload
+from qlik.qlik_client import build_check_result_from_engine_snapshot
+from qlik.semantic_snapshot import capture_semantic_snapshot
+from qlik.semantic_diff import compute_semantic_diff
+from qlik.scanner import _get_authorized_contacts
+from utils.repo import Repo
+from utils.database import get_session, init_engine
+
+logger = logging.getLogger("watch_engine")
+
+
+def _snapshot_from_engine(engine: QlikEngineClient, app_id: str) -> Dict[str, Any]:
+    """
+    Monta um snapshot simples a partir da Engine API.
+
+    Ajuste o conteúdo conforme os métodos disponíveis no QlikEngineClient.
+    """
+    objects = engine.list_kpi_objects(app_id)
+
+    captured_at = datetime.now(timezone.utc).isoformat()
+    manifest: list[Dict[str, Any]] = []
+
+    for obj in objects:
+        manifest.append(
+            {
+                "id": obj.get("id"),
+                "type": obj.get("type"),
+                "title": obj.get("title"),
+                "definition": obj.get("definition"),
+                "value": obj.get("value"),
+            }
+        )
+
+    return {
+        "manifest": manifest,
+        "captured_at": captured_at,
+        "source": "engine",
+        "app_id": app_id,
+    }
+
+
+def _should_fire(rule, now: datetime) -> bool:
+    """Verifica se já passou o intervalo mínimo para disparar de novo."""
+    if rule.last_sent_at is None:
+        return True
+    delta = (now - rule.last_sent_at).total_seconds()
+    return delta >= (rule.interval_seconds or 0)
+
+
+def _should_notify(check_result, rule) -> bool:
+    """Decide se deve notificar considerando diff e configuração da regra."""
+    send_if_no_change = bool(getattr(rule, "send_if_no_change", False))
+    return (not check_result.skip_notification) or send_if_no_change
+
+
+def _build_context(check_result) -> Dict[str, Any]:
+    return {
+        "panel_id": check_result.panel_id,
+        "panel_name": check_result.panel_name,
+        "hash_prefix": (check_result.sha256 or "")[:7] or "-",
+    }
+
+
+def process_once(settings: Settings, service: WebhookNotificationService) -> None:
+    """
+    Um ciclo de checagem:
+
+    - Busca regras em panel_notification_rules.
+    - Para cada painel com qlik_app_id:
+        - Consulta Engine API
+        - Gera snapshot
+        - Calcula diff com snapshot anterior
+        - Se houver diff e respeitar intervalo, chama webhook
+        - Atualiza last_sent_at
+    """
+    repo = Repo()
+    engine = QlikEngineClient(settings)
+
+    try:
+        rules = repo.get_notification_rules()
+        now = datetime.now(timezone.utc)
+
+        logger.info(
+            "Iniciando ciclo de notificacao (regras=%d)",
+            len(rules),
+        )
+
+        for rule, panel in rules:
+            if not panel.qlik_app_id:
+                logger.info(
+                    "Painel sem qlik_app_id, ignorando",
+                    extra={"panel_id": panel.id, "panel_name": panel.name},
+                )
+                continue
+
+            if not _should_fire(rule, now):
+                continue
+
+            logger.info(
+                "Verificando painel via Engine",
+                extra={
+                    "panel_id": panel.id,
+                    "panel_name": panel.name,
+                    "qlik_app_id": panel.qlik_app_id,
+                },
+            )
+
+            try:
+                current_snapshot = _snapshot_from_engine(engine, panel.qlik_app_id)
+            except Exception as exc:
+                logger.exception(
+                    "Falha ao obter snapshot da Engine",
+                    extra={
+                        "panel_id": panel.id,
+                        "panel_name": panel.name,
+                        "qlik_app_id": panel.qlik_app_id,
+                        "error": str(exc),
+                    },
+                )
+                continue
+
+            # Captura snapshot semântico (baseline + cenários) para usar filtros no email
+            semantic_snapshot = None
+            semantic_diff = None
+            engine_sem = None
+            try:
+                previous_semantic = repo.get_semantic_snapshot(panel.id)
+                engine_sem = QlikEngineClient(settings)
+                semantic_snapshot = capture_semantic_snapshot(panel.id, engine_sem)
+                if semantic_snapshot:
+                    semantic_diff = compute_semantic_diff(previous_semantic, semantic_snapshot)
+                    repo.upsert_semantic_snapshot(panel.id, semantic_snapshot)
+            except Exception as exc:
+                logger.warning(
+                    "Falha ao capturar snapshot semantico (filtros)",
+                    extra={
+                        "panel_id": panel.id,
+                        "panel_name": panel.name,
+                        "error": str(exc),
+                    },
+                )
+            finally:
+                if engine_sem:
+                    try:
+                        engine_sem.close()
+                    except Exception:
+                        pass
+
+            check_result = build_check_result_from_engine_snapshot(
+                session=repo.session,
+                panel_id=panel.id,
+                panel_name=panel.name,
+                qlik_app_id=panel.qlik_app_id,
+                current_snapshot=current_snapshot,
+            )
+
+            if not _should_notify(check_result, rule):
+                logger.info(
+                    "Sem alteracoes relevantes para notificar",
+                    extra={
+                        "panel_id": panel.id,
+                        "panel_name": panel.name,
+                    },
+                )
+                continue
+            if check_result.skip_notification and getattr(rule, "send_if_no_change", False):
+                logger.info(
+                    "Enviando mesmo sem diff por configuracao da regra",
+                    extra={"panel_id": panel.id, "panel_name": panel.name},
+                )
+
+            min_level = PermissionLevel.from_string(
+                getattr(panel, "min_permission_level", None),
+                default=settings.default_min_permission,
+            )
+            authorized_contacts = _get_authorized_contacts(
+                get_session, panel.id, min_level
+            )
+            if not authorized_contacts:
+                logger.warning(
+                    "Nenhum contacto autorizado (>= %s), notificacao ignorada",
+                    min_level.value,
+                    extra={"panel_id": panel.id, "panel_name": panel.name},
+                )
+                continue
+
+            payload = build_webhook_payload(
+                check_result,
+                authorized_contacts,
+                semantic_snapshot=semantic_snapshot,
+                semantic_diff=semantic_diff,
+            )
+
+            logger.info(
+                "Enviando notificacao para webhook",
+                extra={
+                    "panel_id": panel.id,
+                    "panel_name": panel.name,
+                },
+            )
+
+            try:
+                service.send_on_change(
+                    {"id": panel.id, "name": panel.name, "file_name": panel.file_name, "hash": check_result.sha256},
+                    check_result.diff,
+                    payload=payload,
+                    context=_build_context(check_result),
+                )
+            except Exception:
+                # erro já logado no serviço
+                continue
+
+            rule.last_sent_at = now
+            repo.session.add(rule)
+
+        try:
+            repo.session.commit()
+        except Exception:
+            repo.session.rollback()
+            raise
+
+    finally:
+        try:
+            engine.close()
+        except Exception:
+            pass
+        repo.close()
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format='{"timestamp": "%(asctime)s", "level": "%(levelname)s", '
+        '"logger": "%(name)s", "message": "%(message)s"}',
+    )
+
+    load_settings.cache_clear()
+    settings = load_settings()
+    poll_interval_seconds = int(
+        os.getenv("WATCH_INTERVAL_SECONDS")
+        or os.getenv("POLL_INTERVAL")
+        or settings.poll_interval
+        or 60
+    )
+
+    logger.info(
+        "Watcher iniciado (engine only). Intervalo=%ss, WEBHOOK_URL=%s",
+        poll_interval_seconds,
+        settings.webhook_url or "(not set)",
+    )
+
+    database_url = settings.database_url
+    if not database_url:
+        raise RuntimeError(
+            "DATABASE_URL nao definido. Configure a string de conexao no ambiente."
+        )
+
+    init_engine(database_url)
+    service = WebhookNotificationService(settings)
+
+    while True:
+        process_once(settings, service)
+        time.sleep(poll_interval_seconds)
+
+
+if __name__ == "__main__":
+    main()
