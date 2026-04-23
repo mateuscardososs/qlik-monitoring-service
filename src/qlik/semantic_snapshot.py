@@ -12,6 +12,27 @@ from utils.database import get_session
 
 logger = logging.getLogger("qlik.semantic_snapshot")
 
+KPI_TYPES = {"kpi"}
+HYPERCUBE_TYPES = {
+    "hypercube",
+    "table",
+    "straight-table",
+    "pivot-table",
+    "pivot",
+    "barchart",
+    "linechart",
+    "piechart",
+    "scatterplot",
+    "combochart",
+    "treemap",
+    "map",
+    "gauge",
+    "histogram",
+    "distributionplot",
+    "funnelchart",
+    "waterfallchart",
+}
+
 
 def _safe_serialize_df(df: pd.DataFrame, limit: int = 200) -> List[Dict[str, Any]]:
     limited = df.head(limit)
@@ -22,6 +43,7 @@ def _capture_objects_current_state(
     *,
     objects: List[Dict[str, Any]],
     engine_client: QlikEngineClient,
+    expected_filter_fields: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Captura o snapshot no estado atual do app (seleções atuais já aplicadas).
@@ -31,32 +53,118 @@ def _capture_objects_current_state(
 
     for entry in objects:
         name = entry.get("name") or entry.get("id") or entry.get("expression")
-        typ = (entry.get("type") or "").lower()
+        configured_type = (entry.get("type") or "").lower()
         obj_id = entry.get("id")
 
-        if not name or not typ:
+        if not name or not obj_id:
+            logger.info(
+                "Objeto semantico ignorado por configuracao incompleta name=%s object_id=%s configured_type=%s",
+                name,
+                obj_id,
+                configured_type or "-",
+            )
             continue
 
         try:
-            if typ == "expression" and obj_id:
+            layout = engine_client.get_object_layout(obj_id)
+            actual_type = ((layout.get("qInfo") or {}).get("qType") or "").lower()
+            has_hypercube = isinstance(layout.get("qHyperCube"), dict)
+
+            logger.info(
+                "Capturando objeto semantico object_id=%s configured_type=%s object_type=%s has_hypercube=%s",
+                obj_id,
+                configured_type or "-",
+                actual_type or "-",
+                has_hypercube,
+            )
+            try:
+                engine_client.log_object_selection_diagnostics(
+                    obj_id,
+                    expected_filter_fields=expected_filter_fields,
+                )
+            except Exception as diag_exc:
+                logger.warning(
+                    "Falha ao gerar diagnostico do objeto object_id=%s: %s",
+                    obj_id,
+                    diag_exc,
+                )
+
+            semantic_kind = ""
+            if configured_type == "expression":
+                semantic_kind = "expression"
+            elif configured_type in KPI_TYPES or actual_type in KPI_TYPES:
+                semantic_kind = "kpi"
+            elif configured_type in HYPERCUBE_TYPES or actual_type in HYPERCUBE_TYPES or has_hypercube:
+                semantic_kind = "hypercube"
+
+            if semantic_kind == "expression":
                 val = engine_client.evaluate_ex(obj_id)
                 snapshot[name] = {"type": "expression", "value": val}
 
-            elif typ == "kpi" and obj_id:
+            elif semantic_kind == "kpi":
                 snapshot[name] = {"type": "kpi", "value": engine_client.get_kpi_value(obj_id)}
 
-            elif typ == "hypercube" and obj_id:
-                layout = engine_client.get_object_layout(obj_id)
-                snapshot[name] = {"type": "hypercube_layout", "layout": layout}
+            elif semantic_kind == "hypercube":
+                extracted = engine_client.get_hypercube_data(obj_id)
+                snapshot[name] = extracted
+                logger.info(
+                    "Hypercube extraido com sucesso object_id=%s object_type=%s rows=%s dimensions=%s measures=%s",
+                    obj_id,
+                    extracted.get("object_type") or actual_type or configured_type or "-",
+                    len(extracted.get("rows") or []),
+                    len(extracted.get("dimensions") or []),
+                    len(extracted.get("measures") or []),
+                )
 
             else:
-                # tipos desconhecidos ficam ignorados
+                logger.info(
+                    "Objeto semantico ignorado object_id=%s configured_type=%s object_type=%s motivo=%s",
+                    obj_id,
+                    configured_type or "-",
+                    actual_type or "-",
+                    "tipo_nao_suportado",
+                )
                 continue
 
         except Exception as exc:  # integrações externas
-            logger.warning("Falha ao capturar %s (%s): %s", name, typ, exc)
+            logger.warning(
+                "Falha ao capturar objeto semantico name=%s object_id=%s configured_type=%s: %s",
+                name,
+                obj_id,
+                configured_type or "-",
+                exc,
+            )
 
     return snapshot
+
+
+def _count_hypercube_rows(snapshot: Dict[str, Any]) -> int:
+    total = 0
+    for item in snapshot.values():
+        if isinstance(item, dict) and isinstance(item.get("rows"), list):
+            total += len(item.get("rows") or [])
+    return total
+
+
+def _merge_selections(base_selections: List[Dict[str, Any]], extra_selections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    merged: List[Dict[str, Any]] = []
+    field_to_index: Dict[str, int] = {}
+
+    for selection in list(base_selections or []) + list(extra_selections or []):
+        if not isinstance(selection, dict):
+            continue
+        field = str(selection.get("field") or "").strip()
+        values = selection.get("values")
+        if not field or not isinstance(values, list) or not values:
+            continue
+        normalized = {"field": field, "values": values}
+        if field in field_to_index:
+            merged[field_to_index[field]] = normalized
+        else:
+            field_to_index[field] = len(merged)
+            merged.append(normalized)
+
+    return merged
 
 
 def capture_semantic_snapshot(
@@ -92,6 +200,7 @@ def capture_semantic_snapshot(
 
     app_id = cfg.get("app_id")
     objects = cfg.get("objects") or []
+    baseline_selections = cfg.get("selections") or []
     scenarios = cfg.get("scenarios") or []
 
     if not app_id:
@@ -101,6 +210,15 @@ def capture_semantic_snapshot(
     # 2) Abre app uma vez
     try:
         engine_client.open_doc(app_id)
+        engine_client.log_field_name_diagnostics(
+            ["Projeto", "Ano Reportado", "Mês Reportado"]
+        )
+        selection_fields = [
+            str(item.get("field")).strip()
+            for item in (baseline_selections or [])
+            if isinstance(item, dict) and str(item.get("field") or "").strip()
+        ]
+        engine_client.log_filterpane_field_diagnostics(selection_fields)
     except Exception as exc:
         logger.exception("Falha ao abrir app %s do painel %s: %s", app_id, panel_id, exc)
         return {}
@@ -113,7 +231,28 @@ def capture_semantic_snapshot(
             try:
                 if clear_before_baseline:
                     engine_client.clear_all()
-                result["baseline"] = _capture_objects_current_state(objects=objects, engine_client=engine_client)
+                if baseline_selections:
+                    logger.info(
+                        "Aplicando selecoes base do painel panel_id=%s total=%s",
+                        panel_id,
+                        len(baseline_selections),
+                    )
+                    engine_client.apply_selections(baseline_selections, clear_first=False)
+                result["baseline"] = _capture_objects_current_state(
+                    objects=objects,
+                    engine_client=engine_client,
+                    expected_filter_fields=[
+                        str(item.get("field")).strip()
+                        for item in baseline_selections
+                        if isinstance(item, dict) and str(item.get("field") or "").strip()
+                    ],
+                )
+                logger.info(
+                    "Baseline capturado panel_id=%s hypercube_rows=%s filtros_base=%s",
+                    panel_id,
+                    _count_hypercube_rows(result["baseline"]),
+                    len(baseline_selections),
+                )
             except Exception as exc:
                 logger.exception("Falha ao capturar baseline do painel %s: %s", panel_id, exc)
                 result["baseline"] = {}
@@ -124,14 +263,31 @@ def capture_semantic_snapshot(
 
             for sc in scenarios:
                 sc_name = sc.get("name") or "scenario"
-                selections = sc.get("selections") or []
+                selections = _merge_selections(baseline_selections, sc.get("selections") or [])
 
                 try:
+                    logger.info(
+                        "Aplicando selecoes do cenario panel_id=%s scenario=%s total=%s",
+                        panel_id,
+                        sc_name,
+                        len(selections),
+                    )
                     # limpa e aplica seleções do cenário
                     engine_client.apply_selections(selections, clear_first=True)
                     scenarios_out[sc_name] = _capture_objects_current_state(
                         objects=objects,
                         engine_client=engine_client,
+                        expected_filter_fields=[
+                            str(item.get("field")).strip()
+                            for item in selections
+                            if isinstance(item, dict) and str(item.get("field") or "").strip()
+                        ],
+                    )
+                    logger.info(
+                        "Cenario capturado panel_id=%s scenario=%s hypercube_rows=%s",
+                        panel_id,
+                        sc_name,
+                        _count_hypercube_rows(scenarios_out[sc_name]),
                     )
                 except Exception as exc:
                     logger.exception("Falha ao capturar cenário '%s' do painel %s: %s", sc_name, panel_id, exc)

@@ -1,4 +1,3 @@
-# api/webhook.py
 from __future__ import annotations
 
 import json
@@ -200,7 +199,7 @@ def build_prompt_from_insights(
 
     prompt = (
         "Você é um assistente de comunicação executiva.\n"
-        f'Gere um resumo curto e claro (máx. 6 linhas) sobre o painel "{panel.display_name}".\n\n'
+        f'Gere um resumo curto e claro sobre o painel "{panel.display_name}".\n\n'
         f"INSIGHTS recebidos:\n{formatted}\n\n"
         "Regras:\n"
         "- Escreva para público não técnico.\n"
@@ -357,7 +356,178 @@ def _load_semantic_snapshot_from_db(panel_id: int, settings: Settings) -> Dict[s
 
 
 # ----------------------------- Helpers de email ----------------------- #
-def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[dict[str, str]]:
+def _escape_html(value: Any) -> str:
+    return str(value or "").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _extract_cell_display_value(cell: Any) -> str:
+    if isinstance(cell, dict):
+        if cell.get("qText") not in (None, ""):
+            return str(cell.get("qText"))
+        if cell.get("qNum") not in (None, ""):
+            return str(cell.get("qNum"))
+        if cell.get("text") not in (None, ""):
+            return str(cell.get("text"))
+        if cell.get("num") not in (None, ""):
+            return str(cell.get("num"))
+    text = str(cell or "").strip()
+    return text
+
+
+def _format_hypercube_preview_html(raw: Dict[str, Any], *, max_rows: int = 5) -> str | None:
+    rows = raw.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return None
+
+    pivot_preview = raw.get("pivot_preview") or {}
+    dimensions = [item for item in (raw.get("dimensions") or []) if isinstance(item, dict)]
+    row_header_title = str(dimensions[0].get("title") or "Linha") if dimensions else "Linha"
+    column_headers = [str(value) for value in (pivot_preview.get("column_headers") or []) if str(value).strip()]
+    if not column_headers:
+        measure_defs = [str(item.get("title") or "").strip() for item in (raw.get("measures") or []) if isinstance(item, dict)]
+        fallback_headers = [value for value in measure_defs if value]
+        if fallback_headers:
+            column_headers = fallback_headers
+    if not bool(raw.get("is_pivot")) and not column_headers:
+        return None
+    if not column_headers:
+        first_row = rows[0] if isinstance(rows[0], dict) else {}
+        inferred = [str(key) for key in first_row.keys() if str(key) != row_header_title]
+        column_headers = inferred
+    if not column_headers:
+        return None
+
+    rendered_rows: list[str] = []
+    for row in rows[:max_rows]:
+        if not isinstance(row, dict):
+            continue
+        left_cell = _extract_cell_display_value(row.get(row_header_title))
+        cells = [f"<td style=\"padding:6px 8px; border:1px solid #ddd;\">{_escape_html(left_cell or '-')}</td>"]
+        for header in column_headers:
+            cell_value = _extract_cell_display_value(row.get(header))
+            cells.append(
+                f"<td style=\"padding:6px 8px; border:1px solid #ddd; text-align:right;\">{_escape_html(cell_value)}</td>"
+            )
+        rendered_rows.append("<tr>" + "".join(cells) + "</tr>")
+
+    if not rendered_rows:
+        return None
+
+    header_cells = [
+        f"<th style=\"padding:6px 8px; border:1px solid #ddd; text-align:left;\">{_escape_html(row_header_title)}</th>"
+    ]
+    for header in column_headers:
+        header_cells.append(
+            f"<th style=\"padding:6px 8px; border:1px solid #ddd; text-align:left;\">{_escape_html(header)}</th>"
+        )
+
+    return (
+        "<table style=\"border-collapse:collapse; width:100%; margin-top:6px; font-size:12px;\">"
+        "<thead><tr style=\"background:#f8f8f8;\">"
+        + "".join(header_cells)
+        + "</tr></thead><tbody>"
+        + "".join(rendered_rows)
+        + "</tbody></table>"
+    )
+
+
+def _format_hypercube_preview(raw: Dict[str, Any], *, object_id: str, object_name: str) -> Dict[str, str] | None:
+    rows = raw.get("rows")
+    if not isinstance(rows, list):
+        logger.info(
+            "Fallback Sem leitura para hypercube object_id=%s object_name=%s motivo=%s",
+            object_id or "-",
+            object_name or "-",
+            "rows_ausentes",
+        )
+        return None
+
+    object_type = str(raw.get("object_type") or raw.get("type") or "hypercube").strip()
+    dimensions = [str(item.get("title") or f"dimension_{index + 1}") for index, item in enumerate(raw.get("dimensions") or []) if isinstance(item, dict)]
+    measures = [str(item.get("title") or f"measure_{index + 1}") for index, item in enumerate(raw.get("measures") or []) if isinstance(item, dict)]
+    pivot_preview = raw.get("pivot_preview") or {}
+    pivot_columns = [str(value) for value in (pivot_preview.get("column_headers") or []) if str(value).strip()]
+    preview_lines = [
+        "Leitura tabular capturada",
+        f"Tipo: {object_type}",
+        f"Linhas: {len(rows)}",
+        f"Dimensoes: {', '.join(dimensions) if dimensions else '-'}",
+        f"Medidas: {', '.join(measures) if measures else '-'}",
+    ]
+    if pivot_columns:
+        preview_lines.append(f"Colunas: {', '.join(pivot_columns)}")
+
+    preview_count = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        cells = []
+        for key, value in row.items():
+            cell_text = _extract_cell_display_value(value)
+            if not cell_text:
+                continue
+            cells.append(f"{key}={cell_text}")
+        if not cells:
+            continue
+        preview_count += 1
+        preview_lines.append(f"{preview_count}. " + " | ".join(cells[:8]))
+        if preview_count >= 3:
+            break
+
+    if preview_count == 0:
+        preview_lines.append("Preview: sem linhas legiveis")
+
+    logger.info(
+        "Hypercube renderizado para notificacao object_id=%s object_name=%s object_type=%s rows=%s preview_rows=%s",
+        object_id or "-",
+        object_name or "-",
+        object_type,
+        len(rows),
+        preview_count,
+    )
+    return {
+        "text": "\n".join(preview_lines),
+        "html": _format_hypercube_preview_html(raw, max_rows=5) or "",
+    }
+
+
+def _semantic_snapshot_shape(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"kind": type(raw).__name__}
+
+    baseline = raw.get("baseline")
+    scenarios = raw.get("scenarios")
+    objects_direct = raw.get("objects")
+
+    return {
+        "top_keys": sorted(str(key) for key in raw.keys()),
+        "baseline_keys": sorted(str(key) for key in baseline.keys())[:20] if isinstance(baseline, dict) else [],
+        "scenario_names": sorted(str(key) for key in scenarios.keys()) if isinstance(scenarios, dict) else [],
+        "objects_keys": sorted(str(key) for key in objects_direct.keys())[:20] if isinstance(objects_direct, dict) else [],
+    }
+
+
+def _is_semantic_object_payload(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    return any(
+        key in value
+        for key in ("type", "object_type", "value", "rows", "id", "title", "name", "expression", "definition", "expr", "result", "layout")
+    )
+
+
+def _iter_semantic_object_candidates(sem_map: dict[str, Any]):
+    for key, value in (sem_map or {}).items():
+        if not isinstance(value, dict):
+            continue
+        yield key, value
+        if str(key).strip().lower() in {"baseline", "objects"}:
+            for nested_key, nested_value in value.items():
+                if isinstance(nested_value, dict):
+                    yield nested_key, nested_value
+
+
+def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[dict[str, Any]]:
     """
     Extrai linhas de objetos/KPIs do painel:
     Prioridade:
@@ -365,10 +535,15 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
       2) panel_semantic_snapshots (DB)
       3) payload.current_snapshot.manifest
     """
-    rows: list[dict[str, str]] = []
+    rows: list[dict[str, Any]] = []
 
     # 1) Semantic snapshot (payload ou banco)
     semantic_raw = payload.semantic_snapshot or _load_semantic_snapshot_from_db(payload.panel.id, settings) or {}
+    logger.info(
+        "Semantic payload recebido no webhook panel_id=%s shape=%s",
+        payload.panel.id,
+        _semantic_snapshot_shape(semantic_raw),
+    )
 
     # Aceita formatos:
     #   {"objects": {...}}
@@ -437,7 +612,7 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
     def _norm(x: Any) -> str:
         return str(x or "").strip()
 
-    def _value_text(raw: Any) -> str:
+    def _value_text(raw: Any, *, object_id: str = "", object_name: str = "") -> tuple[str, str | None]:
         """
         Converte valores do snapshot para texto.
         Aceita:
@@ -446,7 +621,7 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
           - números/strings
         """
         if raw is None:
-            return "Sem leitura"
+            return "Sem leitura", None
 
         if isinstance(raw, dict):
             # se vier embrulhado
@@ -454,31 +629,54 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
                 raw = raw.get("value")
 
             if isinstance(raw, dict):
+                if isinstance(raw.get("rows"), list):
+                    rendered_hypercube = _format_hypercube_preview(
+                        raw,
+                        object_id=object_id,
+                        object_name=object_name,
+                    )
+                    if rendered_hypercube:
+                        return rendered_hypercube.get("text", "Sem leitura"), rendered_hypercube.get("html")
+
                 # padrões Qlik
                 if raw.get("qText") not in (None, ""):
-                    return str(raw.get("qText"))
+                    return str(raw.get("qText")), None
                 if raw.get("qNum") not in (None, ""):
-                    return str(raw.get("qNum"))
+                    return str(raw.get("qNum")), None
                 # genérico
                 if raw.get("text") not in (None, ""):
-                    return str(raw.get("text"))
+                    return str(raw.get("text")), None
                 if raw.get("label") not in (None, ""):
-                    return str(raw.get("label"))
+                    return str(raw.get("label")), None
                 if raw.get("result") not in (None, ""):
-                    return str(raw.get("result"))
+                    return str(raw.get("result")), None
                 if raw.get("value") not in (None, ""):
-                    return str(raw.get("value"))
+                    return str(raw.get("value")), None
 
             # se for dict estranho, tenta serializar curto
             try:
                 s = json.dumps(raw, ensure_ascii=False)
-                return s if len(s) <= 120 else "Sem leitura"
+                if len(s) <= 120:
+                    return s, None
+                logger.info(
+                    "Fallback Sem leitura para objeto object_id=%s object_name=%s motivo=%s",
+                    object_id or "-",
+                    object_name or "-",
+                    "dict_longo_sem_renderizador",
+                )
+                return "Sem leitura", None
             except Exception:
-                return "Sem leitura"
+                logger.info(
+                    "Fallback Sem leitura para objeto object_id=%s object_name=%s motivo=%s",
+                    object_id or "-",
+                    object_name or "-",
+                    "serializacao_falhou",
+                )
+                return "Sem leitura", None
 
         # primitives
         txt = str(raw).strip()
-        return txt if txt else "Sem leitura"
+        return (txt if txt else "Sem leitura"), None
 
     def _get_semantic_info(sem_map: dict[str, Any], obj_id: str, name: str) -> dict[str, Any] | None:
         """Tenta achar no semantic por id e por name (normalizado)."""
@@ -498,6 +696,16 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
             return sem_map[oid.lower()]
         if nm and nm.lower() in sem_map and isinstance(sem_map.get(nm.lower()), dict):
             return sem_map[nm.lower()]
+
+        for candidate_key, candidate_value in _iter_semantic_object_candidates(sem_map):
+            if not _is_semantic_object_payload(candidate_value):
+                continue
+            candidate_id = _norm(candidate_value.get("id") or candidate_key)
+            candidate_title = _norm(candidate_value.get("title") or candidate_value.get("name") or candidate_key)
+            if oid and candidate_id.lower() == oid.lower():
+                return candidate_value
+            if nm and candidate_title.lower() == nm.lower():
+                return candidate_value
 
         return None
 
@@ -523,14 +731,32 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
             if isinstance(info, dict) and info:
                 expr_text = _norm(info.get("expression") or info.get("definition") or info.get("expr")) or "Sem leitura"
                 raw_value = info.get("value") if "value" in info else info.get("layout") or info.get("result")
+                if raw_value is None and isinstance(info.get("rows"), list):
+                    raw_value = info
 
-            if (not raw_value or _value_text(raw_value) == "Sem leitura") and manifest_entry:
+            current_value_text, current_value_html = _value_text(raw_value, object_id=obj_id, object_name=name)
+            if (not raw_value or current_value_text == "Sem leitura") and manifest_entry:
                 if expr_text == "Sem leitura":
                     expr_text = _norm(manifest_entry.get("definition")) or "Sem leitura"
                 raw_value = manifest_entry.get("value")
+                current_value_text, current_value_html = _value_text(raw_value, object_id=obj_id, object_name=name)
 
-            value_text = _value_text(raw_value)
+            if isinstance(info, dict) and info.get("type") == "hypercube":
+                expr_text = (
+                    _norm(info.get("object_type") or info.get("type"))
+                    or "hypercube"
+                )
+
+            value_text = current_value_text
             title = name if not scenario_label else f"{name} ({scenario_label})"
+
+            logger.info(
+                "Objeto preparado para email object_id=%s title=%s expression=%s value_preview=%s",
+                obj_id or name,
+                title,
+                expr_text,
+                value_text[:200],
+            )
 
             rows.append(
                 {
@@ -538,6 +764,7 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
                     "title": title,
                     "expression": expr_text,
                     "value": value_text,
+                    "value_html": current_value_html,
                 }
             )
             # marca tanto o id quanto o nome para evitar duplicar na varredura de extras
@@ -551,13 +778,35 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
             kk = _norm(k)
             if not kk or kk in seen:
                 continue
+            if kk.lower() in {"baseline", "scenarios", "objects"}:
+                logger.info(
+                    "Container semantico ignorado no email key=%s motivo=%s",
+                    kk,
+                    "container_key",
+                )
+                continue
             if not isinstance(v, dict):
+                continue
+            if not _is_semantic_object_payload(v):
+                logger.info(
+                    "Entrada semantica ignorada no email key=%s motivo=%s",
+                    kk,
+                    "payload_nao_objeto",
+                )
                 continue
             title_base = _norm(v.get("title") or v.get("name") or kk)
             title = title_base if not scenario_label else f"{title_base} ({scenario_label})"
-            value_text = _value_text(v.get("value") or v.get("result"))
-            expr_text = _norm(v.get("expression") or v.get("definition") or v.get("expr")) or "Sem leitura"
-            rows.append({"id": kk, "title": title, "expression": expr_text, "value": value_text})
+            raw_value = v.get("value") or v.get("result") or (v if isinstance(v.get("rows"), list) else None)
+            value_text, value_html = _value_text(raw_value, object_id=kk, object_name=title_base)
+            expr_text = _norm(v.get("expression") or v.get("definition") or v.get("expr") or v.get("object_type") or v.get("type")) or "Sem leitura"
+            logger.info(
+                "Objeto extra preparado para email object_id=%s title=%s expression=%s value_preview=%s",
+                kk,
+                title,
+                expr_text,
+                value_text[:200],
+            )
+            rows.append({"id": kk, "title": title, "expression": expr_text, "value": value_text, "value_html": value_html})
             # evita duplicar se houver mais de uma key representando o mesmo indicador
             seen.add(kk)
 
@@ -566,6 +815,12 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
             _append_rows_from_semantic(sem_map, label)
 
     if rows:
+        logger.info(
+            "Linhas finais do email panel_id=%s rows=%s titles=%s",
+            payload.panel.id,
+            len(rows),
+            [row.get("title") for row in rows],
+        )
         return rows
 
     # Fallback final: usa manifest puro
@@ -581,14 +836,20 @@ def _extract_object_rows(payload: WebhookPayload, settings: Settings) -> list[di
                     "id": obj_id,
                     "title": _norm(entry.get("title") or obj_id),
                     "expression": _norm(entry.get("definition")) or "Sem leitura",
-                    "value": _value_text(entry.get("value")),
+                    "value": _value_text(entry.get("value"))[0],
                 }
             )
 
+    logger.info(
+        "Linhas finais do email via manifest panel_id=%s rows=%s titles=%s",
+        payload.panel.id,
+        len(rows),
+        [row.get("title") for row in rows],
+    )
     return rows
 
 
-def _render_objects_table_simple(rows: list[dict[str, str]]) -> str:
+def _render_objects_table_simple(rows: list[dict[str, Any]]) -> str:
     """Gera HTML de tabela simples com Indicador e Valor (formato executivo)."""
     header = """
     <table style="border-collapse:collapse; width:100%; margin-top:12px; font-family:Arial, Helvetica, sans-serif; font-size:14px;">
@@ -602,13 +863,27 @@ def _render_objects_table_simple(rows: list[dict[str, str]]) -> str:
     """
     body_rows = []
     for r in rows:
-        title = (r.get("title") or "-").replace("<", "&lt;").replace(">", "&gt;")
-        value = (r.get("value") or "Sem leitura").replace("<", "&lt;").replace(">", "&gt;")
+        title = _escape_html(r.get("title") or "-")
+        value_html_raw = r.get("value_html")
+        if isinstance(value_html_raw, str) and value_html_raw.strip():
+            body_rows.append(
+                f"""
+        <tr>
+          <td style="padding:8px 10px; border:1px solid #ddd;">{title}</td>
+          <td style="padding:8px 10px; border:1px solid #ddd; text-align:left; white-space:normal;">{value_html_raw}</td>
+        </tr>
+        """
+            )
+            continue
+        value = _escape_html(r.get("value") or "Sem leitura").replace("\n", "<br>")
+        is_multiline = "<br>" in value
+        value_style = "padding:8px 10px; border:1px solid #ddd; text-align:left; white-space:normal;" if is_multiline else "padding:8px 10px; border:1px solid #ddd; text-align:right;"
+        value_html = f"<div style=\"white-space:pre-wrap;\">{value}</div>" if is_multiline else f"<strong>{value}</strong>"
         body_rows.append(
             f"""
         <tr>
           <td style="padding:8px 10px; border:1px solid #ddd;">{title}</td>
-          <td style="padding:8px 10px; border:1px solid #ddd; text-align:right;"><strong>{value}</strong></td>
+          <td style="{value_style}">{value_html}</td>
         </tr>
         """
         )

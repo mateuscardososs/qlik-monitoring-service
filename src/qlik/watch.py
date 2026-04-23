@@ -63,6 +63,20 @@ def _should_fire(rule, now: datetime) -> bool:
     return delta >= (rule.interval_seconds or 0)
 
 
+def _rule_decision_details(rule, now: datetime) -> Dict[str, Any]:
+    last_sent_at = getattr(rule, "last_sent_at", None)
+    interval_seconds = getattr(rule, "interval_seconds", None)
+    delta_seconds = None
+    if last_sent_at is not None:
+        delta_seconds = (now - last_sent_at).total_seconds()
+    return {
+        "last_sent_at": last_sent_at.isoformat() if getattr(last_sent_at, "isoformat", None) else None,
+        "interval_seconds": interval_seconds,
+        "delta_seconds": delta_seconds,
+        "should_fire": _should_fire(rule, now),
+    }
+
+
 def _should_notify(check_result, rule) -> bool:
     """Decide se deve notificar considerando diff e configuração da regra."""
     send_if_no_change = bool(getattr(rule, "send_if_no_change", False))
@@ -102,14 +116,22 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
         )
 
         for rule, panel in rules:
+            rule_details = _rule_decision_details(rule, now)
+            logger.info(
+                "Avaliando regra do painel panel_id=%s panel_name=%s qlik_app_id=%s last_sent_at=%s interval_seconds=%s delta_seconds=%s should_fire=%s",
+                panel.id,
+                panel.name,
+                panel.qlik_app_id,
+                rule_details["last_sent_at"],
+                rule_details["interval_seconds"],
+                rule_details["delta_seconds"],
+                rule_details["should_fire"],
+            )
             if not panel.qlik_app_id:
                 logger.info(
                     "Painel sem qlik_app_id, ignorando",
                     extra={"panel_id": panel.id, "panel_name": panel.name},
                 )
-                continue
-
-            if not _should_fire(rule, now):
                 continue
 
             logger.info(
@@ -169,6 +191,17 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                 qlik_app_id=panel.qlik_app_id,
                 current_snapshot=current_snapshot,
             )
+            logger.info(
+                "Diff avaliado panel_id=%s panel_name=%s skip_notification=%s diff_counts=%s",
+                panel.id,
+                panel.name,
+                check_result.skip_notification,
+                {
+                    "added": len(check_result.diff.get("added", []) or []),
+                    "removed": len(check_result.diff.get("removed", []) or []),
+                    "changed": len(check_result.diff.get("changed", []) or []),
+                },
+            )
 
             if not _should_notify(check_result, rule):
                 logger.info(
@@ -176,6 +209,19 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                     extra={
                         "panel_id": panel.id,
                         "panel_name": panel.name,
+                    },
+                )
+                continue
+
+            if not rule_details["should_fire"]:
+                logger.info(
+                    "Captura concluida, mas notificacao bloqueada pela regra de intervalo",
+                    extra={
+                        "panel_id": panel.id,
+                        "panel_name": panel.name,
+                        "last_sent_at": rule_details["last_sent_at"],
+                        "interval_seconds": rule_details["interval_seconds"],
+                        "delta_seconds": rule_details["delta_seconds"],
                     },
                 )
                 continue
@@ -205,6 +251,13 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                 authorized_contacts,
                 semantic_snapshot=semantic_snapshot,
                 semantic_diff=semantic_diff,
+            )
+            logger.info(
+                "Payload semantico preparado para webhook panel_id=%s semantic_top_keys=%s baseline_keys=%s scenario_names=%s",
+                panel.id,
+                sorted(list((semantic_snapshot or {}).keys())) if isinstance(semantic_snapshot, dict) else [],
+                sorted(list(((semantic_snapshot or {}).get("baseline") or {}).keys()))[:20] if isinstance((semantic_snapshot or {}).get("baseline"), dict) else [],
+                sorted(list(((semantic_snapshot or {}).get("scenarios") or {}).keys())) if isinstance((semantic_snapshot or {}).get("scenarios"), dict) else [],
             )
 
             logger.info(

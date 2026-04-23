@@ -24,6 +24,7 @@ def get_panel_config(db: Session, panel_id: int) -> Dict[str, Any]:
     )
 
     filter_config = panel.filter_config or {}
+    selections = filter_config.get("selections", [])
     scenarios = filter_config.get("scenarios", [])
 
     return {
@@ -36,5 +37,6 @@ def get_panel_config(db: Session, panel_id: int) -> Dict[str, Any]:
             }
             for obj in objects
         ],
+        "selections": selections,
         "scenarios": scenarios,
     }

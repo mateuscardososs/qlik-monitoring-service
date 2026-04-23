@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import ssl
 import time
+from collections import Counter
+from difflib import get_close_matches
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlencode
@@ -13,6 +16,9 @@ import pandas as pd
 from websocket import WebSocket, WebSocketTimeoutException, create_connection
 
 logger = logging.getLogger("qlik.engine_client")
+SET_ANALYSIS_RE = re.compile(r"\{\s*<")
+BRACKET_FIELD_RE = re.compile(r"\[([^\]]+)\]")
+TEMP_FIELD_RE = re.compile(r"(data|date|ano|year|mes|m[eê]s|month|cria|inicio|fatur)", re.IGNORECASE)
 
 
 def _to_bool(value: str | None, default: bool = False) -> bool:
@@ -121,6 +127,8 @@ class QlikEngineClient:
         "funnelchart",
         "waterfallchart",
     ]
+    KPI_TYPES = {"kpi"}
+    FILTERPANE_TYPES = {"filterpane", "filter-pane"}
 
     def __init__(
         self,
@@ -271,7 +279,7 @@ class QlikEngineClient:
     def _send_request(
         self,
         method: str,
-        params: Optional[Dict[str, Any]] = None,
+        params: Optional[Any] = None,
         *,
         handle: Optional[int] = None,
     ) -> Dict[str, Any]:
@@ -330,6 +338,22 @@ class QlikEngineClient:
         )
         return result.get("qDataPages", [])
 
+    def _get_hypercube_pivot_data(
+        self,
+        handle: int,
+        *,
+        width: int = 10,
+        height: int = 10,
+        path: str = "/qHyperCubeDef",
+    ) -> List[Dict[str, Any]]:
+        pages = [{"qLeft": 0, "qTop": 0, "qWidth": max(1, width), "qHeight": max(1, height)}]
+        result = self._send_request(
+            "GetHyperCubePivotData",
+            {"qPath": path, "qPages": pages},
+            handle=handle,
+        )
+        return result.get("qDataPages") or result.get("qPivotDataPages") or []
+
     def _extract_title_from_properties(self, props: Dict[str, Any]) -> Optional[str]:
         meta_def = props.get("qMetaDef") or {}
         if isinstance(meta_def, dict):
@@ -372,14 +396,460 @@ class QlikEngineClient:
                 value["qNum"] = cell.get("qNum")
         return value
 
+    def get_available_field_names(self, *, include_sys_vars: bool = False) -> List[str]:
+        result = self._send_request(
+            "GetTablesAndKeys",
+            [
+                {"qcx": 1000, "qcy": 1000},
+                {"qcx": 0, "qcy": 0},
+                30,
+                False,
+                include_sys_vars,
+                False,
+            ],
+            handle=self._require_doc_handle(),
+        )
+
+        field_names: List[str] = []
+        seen: set[str] = set()
+        for table in result.get("qtr") or []:
+            if not isinstance(table, dict):
+                continue
+            for field in table.get("qFields") or []:
+                if not isinstance(field, dict):
+                    continue
+                field_name = field.get("qName")
+                if not isinstance(field_name, str):
+                    continue
+                normalized = field_name.strip()
+                if normalized and normalized not in seen:
+                    seen.add(normalized)
+                    field_names.append(normalized)
+
+        field_names.sort(key=str.lower)
+        return field_names
+
+    def log_field_name_diagnostics(self, search_terms: Optional[List[str]] = None) -> None:
+        terms = [term for term in (search_terms or []) if isinstance(term, str) and term.strip()]
+        try:
+            field_names = self.get_available_field_names()
+        except Exception as exc:
+            logger.warning("Falha ao listar campos disponiveis no app: %s", exc)
+            return
+
+        logger.info("Campos Qlik disponiveis encontrados total=%s", len(field_names))
+        if field_names:
+            logger.info("Campos Qlik disponiveis: %s", field_names)
+
+        for term in terms:
+            normalized_term = term.strip()
+            if not normalized_term:
+                continue
+
+            exact_matches = [field for field in field_names if field.lower() == normalized_term.lower()]
+            token_parts = [part.lower() for part in normalized_term.replace("-", " ").split() if part.strip()]
+            likely_matches = [
+                field
+                for field in field_names
+                if field.lower() != normalized_term.lower()
+                and (
+                    normalized_term.lower() in field.lower()
+                    or field.lower() in normalized_term.lower()
+                    or all(token in field.lower() for token in token_parts)
+                )
+            ]
+            fuzzy_matches = get_close_matches(normalized_term, field_names, n=10, cutoff=0.5)
+
+            deduped_likely: List[str] = []
+            seen_matches: set[str] = set()
+            for candidate in likely_matches + fuzzy_matches:
+                if candidate not in seen_matches:
+                    seen_matches.add(candidate)
+                    deduped_likely.append(candidate)
+
+            logger.info(
+                "Diagnostico de campos termo=%s exact_matches=%s likely_matches=%s",
+                normalized_term,
+                exact_matches,
+                deduped_likely,
+            )
+
+    def _extract_object_type(self, layout: Dict[str, Any], props: Dict[str, Any]) -> Optional[str]:
+        for container in (layout, props):
+            if not isinstance(container, dict):
+                continue
+            qinfo = container.get("qInfo") or {}
+            qtype = qinfo.get("qType")
+            if isinstance(qtype, str) and qtype.strip():
+                return qtype.strip()
+        visualization = props.get("visualization")
+        if isinstance(visualization, str) and visualization.strip():
+            return visualization.strip()
+        return None
+
+    def _extract_dimension_definitions(self, props: Dict[str, Any]) -> List[Dict[str, Any]]:
+        hyper_def = props.get("qHyperCubeDef") or {}
+        if not isinstance(hyper_def, dict):
+            return []
+        return [item for item in (hyper_def.get("qDimensions") or []) if isinstance(item, dict)]
+
+    def _extract_measure_definitions(self, props: Dict[str, Any]) -> List[Dict[str, Any]]:
+        hyper_def = props.get("qHyperCubeDef") or {}
+        if not isinstance(hyper_def, dict):
+            return []
+        return [item for item in (hyper_def.get("qMeasures") or []) if isinstance(item, dict)]
+
+    def _serialize_dimension_info(self, info: Dict[str, Any], fallback_def: Dict[str, Any], index: int) -> Dict[str, Any]:
+        field_defs = (
+            info.get("qGroupFieldDefs")
+            or ((fallback_def.get("qDef") or {}).get("qFieldDefs") if isinstance(fallback_def.get("qDef"), dict) else None)
+            or []
+        )
+        fallback_title = (
+            info.get("qFallbackTitle")
+            or ((fallback_def.get("qDef") or {}).get("qFieldLabels") or [None])[0]
+            or (field_defs[0] if field_defs else None)
+            or f"dimension_{index + 1}"
+        )
+        return {
+            "index": index,
+            "title": fallback_title,
+            "field_defs": field_defs,
+            "tags": info.get("qTags") or [],
+        }
+
+    def _serialize_measure_info(self, info: Dict[str, Any], fallback_def: Dict[str, Any], index: int) -> Dict[str, Any]:
+        qdef = fallback_def.get("qDef") if isinstance(fallback_def, dict) else {}
+        if not isinstance(qdef, dict):
+            qdef = {}
+        fallback_title = (
+            info.get("qFallbackTitle")
+            or qdef.get("qLabel")
+            or qdef.get("qDef")
+            or f"measure_{index + 1}"
+        )
+        return {
+            "index": index,
+            "title": fallback_title,
+            "expression": qdef.get("qDef"),
+            "label_expression": qdef.get("qLabelExpression"),
+            "tags": info.get("qTags") or [],
+        }
+
+    def _serialize_matrix_cell(self, cell: Any) -> Dict[str, Any]:
+        if not isinstance(cell, dict):
+            return {"text": None, "num": None}
+        return {
+            "text": cell.get("qText"),
+            "num": cell.get("qNum"),
+            "state": cell.get("qState"),
+            "elem_number": cell.get("qElemNumber"),
+        }
+
+    def _serialize_matrix_rows(
+        self,
+        matrix: List[List[Dict[str, Any]]],
+        columns: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        for row in matrix:
+            record: Dict[str, Any] = {}
+            for index, cell in enumerate(row):
+                title = columns[index]["title"] if index < len(columns) else f"column_{index + 1}"
+                record[title] = self._serialize_matrix_cell(cell)
+            rows.append(record)
+        return rows
+
+    def _node_display_text(self, node: Dict[str, Any]) -> str:
+        text = str(node.get("qText") or "").strip()
+        if text:
+            return text
+        if str(node.get("qType") or "").upper() == "T":
+            return "Totais"
+        return "-"
+
+    def _flatten_pivot_nodes(self, nodes: List[Dict[str, Any]], prefix: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        path = list(prefix or [])
+        leaves: List[Dict[str, Any]] = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            label = self._node_display_text(node)
+            next_path = path + [label]
+            sub_nodes = node.get("qSubNodes") or []
+            if isinstance(sub_nodes, list) and sub_nodes:
+                leaves.extend(self._flatten_pivot_nodes(sub_nodes, next_path))
+                continue
+            leaf_label = " / ".join([part for part in next_path if part and part != "-"]) or label
+            leaves.append({"label": leaf_label, "path": next_path, "raw": node})
+        return leaves
+
+    def _normalize_pivot_leaf_labels(self, leaves: List[Dict[str, Any]]) -> List[str]:
+        """
+        Em pivots o topo/esquerda podem vir como árvore multinível.
+        Preferimos o último segmento (mais legível), e só usamos o caminho completo
+        quando o último segmento colide entre colunas/linhas.
+        """
+        normalized_parts: List[List[str]] = []
+        for leaf in leaves:
+            path = leaf.get("path") if isinstance(leaf, dict) else None
+            if not isinstance(path, list):
+                path = []
+            parts = [str(part).strip() for part in path if str(part).strip() and str(part).strip() != "-"]
+            if not parts:
+                fallback = str(leaf.get("label") if isinstance(leaf, dict) else "").strip() or "-"
+                parts = [fallback]
+            normalized_parts.append(parts)
+
+        last_labels = [parts[-1] for parts in normalized_parts if parts]
+        collisions = {label for label, count in Counter(last_labels).items() if count > 1}
+
+        labels: List[str] = []
+        for parts in normalized_parts:
+            leaf_label = parts[-1]
+            if leaf_label in collisions and len(parts) > 1:
+                labels.append(" / ".join(parts))
+            else:
+                labels.append(leaf_label)
+        return labels
+
+    def _extract_pivot_table_rows(
+        self,
+        pivot_pages: List[Dict[str, Any]],
+        row_header_title: str,
+    ) -> Dict[str, Any]:
+        if not pivot_pages:
+            return {"column_headers": [], "row_headers": [], "rows": []}
+
+        page = pivot_pages[0]
+        left_nodes = page.get("qLeft") or []
+        top_nodes = page.get("qTop") or []
+        data_grid = page.get("qData") or []
+
+        left_leaves = self._flatten_pivot_nodes(left_nodes if isinstance(left_nodes, list) else [])
+        top_leaves = self._flatten_pivot_nodes(top_nodes if isinstance(top_nodes, list) else [])
+        column_headers = self._normalize_pivot_leaf_labels(top_leaves)
+        row_headers = self._normalize_pivot_leaf_labels(left_leaves)
+
+        rows: List[Dict[str, Any]] = []
+        for row_index, row_cells in enumerate(data_grid):
+            if not isinstance(row_cells, list):
+                continue
+            row_label = row_headers[row_index] if row_index < len(row_headers) else f"linha_{row_index + 1}"
+            row_record: Dict[str, Any] = {row_header_title: {"text": row_label, "num": None}}
+            for col_index, cell in enumerate(row_cells):
+                col_label = column_headers[col_index] if col_index < len(column_headers) else f"coluna_{col_index + 1}"
+                row_record[col_label] = self._serialize_matrix_cell(cell)
+            rows.append(row_record)
+
+        return {
+            "column_headers": column_headers,
+            "row_headers": row_headers,
+            "rows": rows,
+        }
+
     # ------------------------------------------------------------------
     # ✅ Seleções
     # ------------------------------------------------------------------
     def clear_all(self) -> None:
         """Limpa todas as seleções do app atual."""
+        logger.info("Limpando selecoes do app atual")
         self._send_request("ClearAll", {}, handle=self._require_doc_handle())
 
-    def apply_selections(self, selections: List[Dict[str, Any]], *, clear_first: bool = False) -> None:
+    def _normalize_selection_token(self, value: Any) -> str:
+        return str(value or "").strip().lower()
+
+    def _value_matches_cell(self, desired_value: Any, cell: Dict[str, Any]) -> bool:
+        wanted = self._normalize_selection_token(desired_value)
+        if not wanted:
+            return False
+
+        text = self._normalize_selection_token(cell.get("qText"))
+        if text and text == wanted:
+            return True
+
+        qnum = cell.get("qNum")
+        if qnum not in (None, ""):
+            num_as_str = self._normalize_selection_token(str(qnum))
+            if num_as_str == wanted:
+                return True
+            try:
+                as_float = float(qnum)
+                normalized_num = str(int(as_float)) if as_float.is_integer() else str(as_float)
+                if self._normalize_selection_token(normalized_num) == wanted:
+                    return True
+            except Exception:
+                pass
+
+        return False
+
+    def _create_list_session_object(self, field_name: str, state_name: str) -> Dict[str, Any]:
+        result = self._send_request(
+            "CreateSessionObject",
+            {
+                "qInfo": {"qType": "tmp-selection-list"},
+                "qListObjectDef": {
+                    "qStateName": state_name,
+                    "qDef": {"qFieldDefs": [field_name]},
+                    "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 5000, "qWidth": 1}],
+                },
+            },
+            handle=self._require_doc_handle(),
+        )
+        handle = (result.get("qReturn") or {}).get("qHandle")
+        if handle is None:
+            raise RuntimeError(f"Falha ao criar list object para campo '{field_name}'")
+        layout = self._send_request("GetLayout", {}, handle=handle).get("qLayout", {})
+        qid = (layout.get("qInfo") or {}).get("qId") if isinstance(layout, dict) else None
+        return {"handle": handle, "id": qid, "layout": layout}
+
+    def _destroy_session_object_if_possible(self, object_id: Optional[str]) -> None:
+        if not object_id:
+            return
+        try:
+            self._send_request("DestroySessionObject", {"qId": object_id}, handle=self._require_doc_handle())
+        except Exception:
+            logger.debug("Falha ao destruir session object qId=%s", object_id)
+
+    def _extract_list_object_cells(self, list_layout: Dict[str, Any]) -> List[Dict[str, Any]]:
+        list_obj = list_layout.get("qListObject") if isinstance(list_layout, dict) else {}
+        pages = (list_obj or {}).get("qDataPages") or []
+        cells: List[Dict[str, Any]] = []
+        for page in pages:
+            for row in (page.get("qMatrix") or []):
+                if not isinstance(row, list):
+                    continue
+                for cell in row:
+                    if isinstance(cell, dict):
+                        cells.append(cell)
+        return cells
+
+    def _select_field_via_list_object(self, field_name: str, values: List[Any], state_name: str) -> Dict[str, Any]:
+        session_obj = self._create_list_session_object(field_name, state_name)
+        handle = session_obj["handle"]
+        session_id = session_obj.get("id")
+        try:
+            cells = self._extract_list_object_cells(session_obj.get("layout") or {})
+            selected_elem_numbers: List[int] = []
+            for cell in cells:
+                elem = cell.get("qElemNumber")
+                if not isinstance(elem, int):
+                    continue
+                if any(self._value_matches_cell(value, cell) for value in values):
+                    selected_elem_numbers.append(elem)
+
+            if not selected_elem_numbers:
+                return {"selected": False, "matched_count": 0, "matched_values": []}
+
+            self._send_request(
+                "SelectListObjectValues",
+                {
+                    "qPath": "/qListObjectDef",
+                    "qValues": selected_elem_numbers,
+                    "qToggleMode": False,
+                    "qSoftLock": False,
+                },
+                handle=handle,
+            )
+
+            matched_values = [
+                {"qText": cell.get("qText"), "qNum": cell.get("qNum"), "qState": cell.get("qState")}
+                for cell in cells
+                if isinstance(cell.get("qElemNumber"), int) and cell.get("qElemNumber") in selected_elem_numbers
+            ]
+            return {"selected": True, "matched_count": len(selected_elem_numbers), "matched_values": matched_values}
+        finally:
+            self._destroy_session_object_if_possible(session_id)
+
+    def get_current_selections(self) -> List[Dict[str, Any]]:
+        result = self._send_request(
+            "CreateSessionObject",
+            {"qInfo": {"qType": "tmp-selection-object"}, "qSelectionObjectDef": {}},
+            handle=self._require_doc_handle(),
+        )
+        handle = (result.get("qReturn") or {}).get("qHandle")
+        if handle is None:
+            return []
+        layout = self._send_request("GetLayout", {}, handle=handle).get("qLayout", {})
+        session_id = ((layout.get("qInfo") or {}).get("qId")) if isinstance(layout, dict) else None
+        try:
+            selections = ((layout.get("qSelectionObject") or {}).get("qSelections")) or []
+            output: List[Dict[str, Any]] = []
+            for item in selections:
+                if not isinstance(item, dict):
+                    continue
+                output.append(
+                    {
+                        "field": item.get("qField"),
+                        "selected_count": item.get("qSelectedCount"),
+                        "selected_text": item.get("qSelected"),
+                    }
+                )
+            return output
+        finally:
+            self._destroy_session_object_if_possible(session_id)
+
+    def log_filterpane_field_diagnostics(self, target_fields: List[str]) -> None:
+        normalized_targets = [self._normalize_selection_token(value) for value in target_fields if str(value or "").strip()]
+        if not normalized_targets:
+            return
+        try:
+            result = self._send_request(
+                "GetObjects",
+                {
+                    "qOptions": {
+                        "qTypes": list(self.FILTERPANE_TYPES),
+                        "qIncludeSessionObjects": False,
+                        "qData": {"title": "/qMetaDef/title"},
+                    }
+                },
+                handle=self._require_doc_handle(),
+            )
+        except Exception as exc:
+            logger.warning("Falha ao listar filter panes para diagnostico: %s", exc)
+            return
+
+        qlist = result.get("qList") if isinstance(result, dict) else None
+        items = (qlist.get("qItems") or []) if isinstance(qlist, dict) else []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            obj_id = str(((item.get("qInfo") or {}).get("qId")) or "").strip()
+            if not obj_id:
+                continue
+            try:
+                props = self._get_object_properties(obj_id)
+            except Exception:
+                continue
+            list_def = props.get("qListObjectDef") or {}
+            qdef = list_def.get("qDef") if isinstance(list_def.get("qDef"), dict) else {}
+            field_defs = [str(value).strip() for value in (qdef.get("qFieldDefs") or []) if str(value).strip()]
+            lower_defs = [value.lower() for value in field_defs]
+            matched = [value for value in field_defs if value.lower() in normalized_targets]
+            title = ((props.get("qMetaDef") or {}).get("title") or (item.get("qData") or {}).get("title"))
+            if matched:
+                logger.info(
+                    "Filter pane encontrado object_id=%s title=%s field_defs=%s matched_targets=%s",
+                    obj_id,
+                    title,
+                    field_defs,
+                    matched,
+                )
+            elif any(any(target in field for target in normalized_targets) for field in lower_defs):
+                logger.info(
+                    "Filter pane proximo object_id=%s title=%s field_defs=%s",
+                    obj_id,
+                    title,
+                    field_defs,
+                )
+
+    def apply_selections(
+        self,
+        selections: List[Dict[str, Any]],
+        *,
+        clear_first: bool = False,
+        state_name: str = "$",
+    ) -> None:
         """
         Aplica seleções no app atual.
         selections: [{"field": "Instância", "values": ["1G"]}, ...]
@@ -400,24 +870,338 @@ class QlikEngineClient:
             values = sel.get("values", [])
 
             if not field or not isinstance(values, list) or not values:
+                logger.info(
+                    "Selecao ignorada por configuracao invalida field=%s values=%s",
+                    field,
+                    values,
+                )
                 continue
 
-            field_res = self._send_request(
-                "GetField",
-                {"qFieldName": field, "qStateName": "$"},
-                handle=doc_handle,
-            )
-            field_handle = field_res.get("qReturn", {}).get("qHandle")
-            if field_handle is None:
-                raise RuntimeError(f"Engine não retornou handle para o campo '{field}'")
+            logger.info("Applying filter state=%s field=%s values=%s", state_name, field, values)
 
-            q_field_values = [{"qText": str(v)} for v in values]
+            list_result = {"selected": False}
+            try:
+                list_result = self._select_field_via_list_object(field, values, state_name)
+                if list_result.get("selected"):
+                    logger.info(
+                        "Selection applied via list object state=%s field=%s matched_count=%s matched_values=%s",
+                        state_name,
+                        field,
+                        list_result.get("matched_count"),
+                        list_result.get("matched_values"),
+                    )
+                else:
+                    logger.info(
+                        "List object nao encontrou valores para field=%s values=%s; tentando fallback GetField.SelectValues",
+                        field,
+                        values,
+                    )
+            except Exception as list_exc:
+                logger.warning(
+                    "Falha na selecao via list object field=%s motivo=%s; usando fallback GetField.SelectValues",
+                    field,
+                    list_exc,
+                )
 
-            self._send_request(
-                "SelectValues",
-                {"qFieldValues": q_field_values, "qToggleMode": False, "qSoftLock": False},
-                handle=field_handle,
+            if not list_result.get("selected"):
+                field_res = self._send_request(
+                    "GetField",
+                    {"qFieldName": field, "qStateName": state_name},
+                    handle=doc_handle,
+                )
+                field_handle = field_res.get("qReturn", {}).get("qHandle")
+                if field_handle is None:
+                    logger.error(
+                        "Selection failed state=%s field=%s motivo=%s",
+                        state_name,
+                        field,
+                        "field_handle_ausente",
+                    )
+                    raise RuntimeError(f"Engine não retornou handle para o campo '{field}'")
+
+                q_field_values = [{"qText": str(v)} for v in values]
+                result = self._send_request(
+                    "SelectValues",
+                    {"qFieldValues": q_field_values, "qToggleMode": False, "qSoftLock": False},
+                    handle=field_handle,
+                )
+                logger.info(
+                    "Selection applied via fallback GetField.SelectValues state=%s field=%s values=%s result=%s",
+                    state_name,
+                    field,
+                    values,
+                    result,
+                )
+
+            current = self.get_current_selections()
+            current_for_field = [
+                item for item in current if self._normalize_selection_token(item.get("field")) == self._normalize_selection_token(field)
+            ]
+            logger.info(
+                "Selection state after filter state=%s field=%s active_selection=%s all_selections=%s",
+                state_name,
+                field,
+                current_for_field,
+                current,
             )
+
+    def _expression_has_set_analysis(self, expression: Any) -> bool:
+        if expression is None:
+            return False
+        return bool(SET_ANALYSIS_RE.search(str(expression)))
+
+    def _extract_expression_field_dependencies(
+        self,
+        expression: Any,
+        *,
+        available_fields: Optional[List[str]] = None,
+    ) -> List[str]:
+        expr = str(expression or "")
+        if not expr.strip():
+            return []
+
+        deps: List[str] = []
+        seen: set[str] = set()
+
+        for match in BRACKET_FIELD_RE.findall(expr):
+            normalized = str(match).strip()
+            if normalized and normalized.lower() not in seen:
+                seen.add(normalized.lower())
+                deps.append(normalized)
+
+        if available_fields:
+            lower_expr = expr.lower()
+            for field in available_fields:
+                normalized = str(field).strip()
+                if not normalized:
+                    continue
+                if normalized.lower() in seen:
+                    continue
+                if normalized.lower() in lower_expr:
+                    seen.add(normalized.lower())
+                    deps.append(normalized)
+
+        return deps
+
+    def _extract_temporal_dependencies(self, dependencies: List[str]) -> List[str]:
+        temporal: List[str] = []
+        seen: set[str] = set()
+        for dep in dependencies:
+            if TEMP_FIELD_RE.search(str(dep) or ""):
+                key = str(dep).strip().lower()
+                if key and key not in seen:
+                    seen.add(key)
+                    temporal.append(str(dep).strip())
+        return temporal
+
+    def _resolve_master_measure_definition(self, library_id: str) -> Dict[str, Any]:
+        if not library_id:
+            return {}
+        try:
+            result = self._send_request(
+                "GetMeasure",
+                {"qId": library_id},
+                handle=self._require_doc_handle(),
+            )
+            handle = (result.get("qReturn") or {}).get("qHandle")
+            if handle is None:
+                return {}
+            layout = self._send_request("GetLayout", {}, handle=handle).get("qLayout", {})
+            qmeasure = layout.get("qMeasure") if isinstance(layout.get("qMeasure"), dict) else {}
+            qmeta = layout.get("qMetaDef") if isinstance(layout.get("qMetaDef"), dict) else {}
+            return {
+                "qDef": qmeasure.get("qDef"),
+                "qLabel": qmeasure.get("qLabel") or qmeta.get("title"),
+                "qLabelExpression": qmeasure.get("qLabelExpression"),
+                "source": "master_measure",
+                "library_id": library_id,
+            }
+        except Exception as exc:
+            logger.warning("Falha ao resolver master measure library_id=%s: %s", library_id, exc)
+            return {}
+
+    def _resolve_master_dimension_definition(self, library_id: str) -> Dict[str, Any]:
+        if not library_id:
+            return {}
+        try:
+            result = self._send_request(
+                "GetDimension",
+                {"qId": library_id},
+                handle=self._require_doc_handle(),
+            )
+            handle = (result.get("qReturn") or {}).get("qHandle")
+            if handle is None:
+                return {}
+            layout = self._send_request("GetLayout", {}, handle=handle).get("qLayout", {})
+            qdim = layout.get("qDim") if isinstance(layout.get("qDim"), dict) else {}
+            qmeta = layout.get("qMetaDef") if isinstance(layout.get("qMetaDef"), dict) else {}
+            return {
+                "qFieldDefs": qdim.get("qFieldDefs") or [],
+                "qFieldLabels": qdim.get("qFieldLabels") or [],
+                "qLabelExpression": qdim.get("qLabelExpression"),
+                "source": "master_dimension",
+                "library_id": library_id,
+                "title": qmeta.get("title"),
+            }
+        except Exception as exc:
+            logger.warning("Falha ao resolver master dimension library_id=%s: %s", library_id, exc)
+            return {}
+
+    def log_object_selection_diagnostics(
+        self,
+        object_id: str,
+        *,
+        expected_filter_fields: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Loga diagnóstico de estado/expressões para auditar divergências entre Engine e UI.
+        """
+        props = self._get_object_properties(object_id)
+        layout = self.get_object_layout(object_id)
+        qinfo = (layout.get("qInfo") or {})
+        qmeta = (props.get("qMetaDef") or {})
+        hdef = (props.get("qHyperCubeDef") or {})
+
+        object_type = self._extract_object_type(layout, props) or "-"
+        state_name = str(hdef.get("qStateName") or "$")
+        dimensions = [item for item in (hdef.get("qDimensions") or []) if isinstance(item, dict)]
+        measures = [item for item in (hdef.get("qMeasures") or []) if isinstance(item, dict)]
+        available_fields: List[str] = []
+        try:
+            available_fields = self.get_available_field_names()
+        except Exception:
+            available_fields = []
+
+        logger.info(
+            "Diagnostico objeto object_id=%s qInfo.qId=%s qInfo.qType=%s object_type=%s qStateName=%s title=%s",
+            object_id,
+            qinfo.get("qId"),
+            qinfo.get("qType"),
+            object_type,
+            state_name,
+            qmeta.get("title") or (layout.get("qMeta") or {}).get("title") or layout.get("title"),
+        )
+
+        has_set_analysis = False
+        all_dependencies: List[str] = []
+        all_dependencies_seen: set[str] = set()
+        for index, dim in enumerate(dimensions):
+            qdef = dim.get("qDef") if isinstance(dim.get("qDef"), dict) else {}
+            library_id = str(dim.get("qLibraryId") or "").strip()
+            field_defs = qdef.get("qFieldDefs") or []
+            label_expr = qdef.get("qLabelExpression")
+            source = "inline_dimension"
+            if (not field_defs) and library_id:
+                resolved_dim = self._resolve_master_dimension_definition(library_id)
+                resolved_defs = resolved_dim.get("qFieldDefs")
+                if isinstance(resolved_defs, list) and resolved_defs:
+                    field_defs = resolved_defs
+                if not label_expr:
+                    label_expr = resolved_dim.get("qLabelExpression")
+                source = resolved_dim.get("source") or source
+
+            field_expr = " | ".join(str(value) for value in field_defs if value is not None)
+            dim_has_set = self._expression_has_set_analysis(field_expr) or self._expression_has_set_analysis(label_expr)
+            has_set_analysis = has_set_analysis or dim_has_set
+            deps = self._extract_expression_field_dependencies(field_expr, available_fields=available_fields)
+            temporal_deps = self._extract_temporal_dependencies(deps)
+            for dep in deps:
+                key = dep.strip().lower()
+                if key and key not in all_dependencies_seen:
+                    all_dependencies_seen.add(key)
+                    all_dependencies.append(dep)
+            logger.info(
+                "Diagnostico dimensao object_id=%s index=%s source=%s library_id=%s field_defs=%s label_expression=%s set_analysis=%s dependencies=%s temporal_dependencies=%s",
+                object_id,
+                index,
+                source,
+                library_id or None,
+                field_defs,
+                label_expr,
+                dim_has_set,
+                deps,
+                temporal_deps,
+            )
+
+        for index, measure in enumerate(measures):
+            qdef = measure.get("qDef") if isinstance(measure.get("qDef"), dict) else {}
+            expr = qdef.get("qDef")
+            label = qdef.get("qLabel")
+            label_expr = qdef.get("qLabelExpression")
+            library_id = str(measure.get("qLibraryId") or "").strip()
+            source = "inline_measure"
+            if (not expr) and library_id:
+                resolved_measure = self._resolve_master_measure_definition(library_id)
+                expr = expr or resolved_measure.get("qDef")
+                label = label or resolved_measure.get("qLabel")
+                label_expr = label_expr or resolved_measure.get("qLabelExpression")
+                source = resolved_measure.get("source") or source
+            mea_has_set = self._expression_has_set_analysis(expr) or self._expression_has_set_analysis(label_expr)
+            has_set_analysis = has_set_analysis or mea_has_set
+            deps = self._extract_expression_field_dependencies(expr, available_fields=available_fields)
+            temporal_deps = self._extract_temporal_dependencies(deps)
+            for dep in deps:
+                key = dep.strip().lower()
+                if key and key not in all_dependencies_seen:
+                    all_dependencies_seen.add(key)
+                    all_dependencies.append(dep)
+            logger.info(
+                "Diagnostico medida object_id=%s index=%s source=%s library_id=%s label=%s expression=%s label_expression=%s set_analysis=%s dependencies=%s temporal_dependencies=%s",
+                object_id,
+                index,
+                source,
+                library_id or None,
+                label,
+                expr,
+                label_expr,
+                mea_has_set,
+                deps,
+                temporal_deps,
+            )
+
+        if state_name != "$":
+            logger.warning(
+                "Objeto em estado alternativo object_id=%s qStateName=%s observacao=%s",
+                object_id,
+                state_name,
+                "selecoes atuais estao sendo aplicadas no estado $ por padrao",
+            )
+
+        if has_set_analysis:
+            logger.warning(
+                "Set analysis detectado no objeto object_id=%s observacao=%s",
+                object_id,
+                "a expressao pode ignorar selecoes globais",
+            )
+
+        normalized_expected = [str(value).strip() for value in (expected_filter_fields or []) if str(value).strip()]
+        missing_expected: List[str] = []
+        if normalized_expected:
+            all_deps_lower = {value.lower() for value in all_dependencies}
+            for field in normalized_expected:
+                if field.lower() not in all_deps_lower:
+                    missing_expected.append(field)
+            logger.info(
+                "Diagnostico filtros x dependencias object_id=%s expected_filters=%s expression_dependencies=%s missing_expected_filters=%s",
+                object_id,
+                normalized_expected,
+                all_dependencies,
+                missing_expected,
+            )
+
+        return {
+            "object_id": object_id,
+            "qInfo_qId": qinfo.get("qId"),
+            "qInfo_qType": qinfo.get("qType"),
+            "object_type": object_type,
+            "qStateName": state_name,
+            "title": qmeta.get("title") or (layout.get("qMeta") or {}).get("title") or layout.get("title"),
+            "has_set_analysis": has_set_analysis,
+            "expression_dependencies": all_dependencies,
+            "missing_expected_filters": missing_expected,
+            "dimensions": len(dimensions),
+            "measures": len(measures),
+        }
 
     # ------------------------------------------------------------------
     # Públicos
@@ -527,12 +1311,14 @@ class QlikEngineClient:
 
         hypercube = layout.get("qHyperCube") or {}
         value = {"id": object_id, "qText": None, "qNum": None}
+        source = "none"
 
         totals = hypercube.get("qGrandTotalRow") or []
         if totals:
             cell = totals[0]
             value["qText"] = cell.get("qText")
             value["qNum"] = cell.get("qNum")
+            source = "qGrandTotalRow"
         else:
             size = hypercube.get("qSize") or {}
             width = max(1, int(size.get("qcx") or 1))
@@ -543,19 +1329,182 @@ class QlikEngineClient:
                 extracted = self._extract_value_from_matrix(matrix)
                 value["qText"] = extracted.get("qText")
                 value["qNum"] = extracted.get("qNum")
+                source = "GetHyperCubeData.qMatrix"
 
         if value["qText"] is None and hypercube.get("qDataPages"):
             matrix = hypercube["qDataPages"][0].get("qMatrix") or []
             extracted = self._extract_value_from_matrix(matrix)
             value["qText"] = extracted.get("qText")
             value["qNum"] = extracted.get("qNum")
+            source = "layout.qDataPages.qMatrix"
+
+        logger.info(
+            "KPI extraido object_id=%s source=%s qText=%s qNum=%s",
+            object_id,
+            source,
+            value.get("qText"),
+            value.get("qNum"),
+        )
 
         return value
+
+    def get_object_properties(self, object_id: str) -> Dict[str, Any]:
+        return self._get_object_properties(object_id)
+
+    def get_object_type(self, object_id: str) -> Optional[str]:
+        props = self._get_object_properties(object_id)
+        layout = self.get_object_layout(object_id)
+        return self._extract_object_type(layout, props)
 
     def get_object_layout(self, object_id: str) -> Dict[str, Any]:
         handle = self._get_object_handle(object_id)
         result = self._send_request("GetLayout", {}, handle=handle)
         return result.get("qLayout", {})
+
+    def get_hypercube_data(
+        self,
+        object_id: str,
+        *,
+        max_rows: int = 200,
+        max_cols: int = 50,
+    ) -> Dict[str, Any]:
+        handle = self._get_object_handle(object_id)
+        props = self._get_object_properties(object_id)
+        layout = self.get_object_layout(object_id)
+
+        hypercube = layout.get("qHyperCube") or {}
+        dimension_defs = self._extract_dimension_definitions(props)
+        measure_defs = self._extract_measure_definitions(props)
+        dimensions_info = hypercube.get("qDimensionInfo") or []
+        measures_info = hypercube.get("qMeasureInfo") or []
+
+        dimension_count = max(len(dimensions_info), len(dimension_defs))
+        measure_count = max(len(measures_info), len(measure_defs))
+
+        dimensions = [
+            self._serialize_dimension_info(
+                dimensions_info[index] if index < len(dimensions_info) and isinstance(dimensions_info[index], dict) else {},
+                dimension_defs[index] if index < len(dimension_defs) else {},
+                index,
+            )
+            for index in range(dimension_count)
+        ]
+
+        measures = [
+            self._serialize_measure_info(
+                measures_info[index] if index < len(measures_info) and isinstance(measures_info[index], dict) else {},
+                measure_defs[index] if index < len(measure_defs) else {},
+                index,
+            )
+            for index in range(measure_count)
+        ]
+
+        size = hypercube.get("qSize") or {}
+        default_width = len(dimensions) + len(measures) or 1
+        width = max(1, min(int(size.get("qcx") or default_width), max_cols))
+        height = max(1, min(int(size.get("qcy") or 1), max_rows))
+        raw_object_type = self._extract_object_type(layout, props) or ""
+        object_type = raw_object_type.lower()
+        q_mode = str(hypercube.get("qMode") or "").upper()
+        has_layout_pivot_pages = bool(hypercube.get("qPivotDataPages"))
+        is_pivot = (
+            "pivot" in object_type
+            or q_mode == "P"
+            or has_layout_pivot_pages
+        )
+        data_source = "qDataPages"
+
+        pivot_pages: List[Dict[str, Any]] = []
+        data_pages: List[Dict[str, Any]] = []
+        if is_pivot:
+            layout_pivot_pages = hypercube.get("qPivotDataPages") or []
+            if layout_pivot_pages:
+                pivot_pages = [page for page in layout_pivot_pages if isinstance(page, dict)]
+                data_source = "layout.qPivotDataPages"
+            if not pivot_pages:
+                pivot_pages = self._get_hypercube_pivot_data(handle, width=width, height=height)
+                data_source = "GetHyperCubePivotData"
+            logger.info(
+                "Hypercube object_id=%s object_type=%s q_mode=%s is_pivot=%s usando_fonte=%s pivot_pages=%s",
+                object_id,
+                raw_object_type or "-",
+                q_mode or "-",
+                is_pivot,
+                data_source,
+                len(pivot_pages),
+            )
+        else:
+            layout_pages = hypercube.get("qDataPages") or []
+            if layout_pages:
+                data_pages = [page for page in layout_pages if isinstance(page, dict)]
+                data_source = "layout.qDataPages"
+            if not data_pages:
+                data_pages = self._get_hypercube_data(handle, width=width, height=height)
+                data_source = "GetHyperCubeData"
+            logger.info(
+                "Hypercube object_id=%s object_type=%s q_mode=%s is_pivot=%s usando_fonte=%s data_pages=%s",
+                object_id,
+                raw_object_type or "-",
+                q_mode or "-",
+                is_pivot,
+                data_source,
+                len(data_pages),
+            )
+
+        matrix: List[List[Dict[str, Any]]] = []
+        if not is_pivot:
+            for page in data_pages:
+                page_matrix = page.get("qMatrix") or []
+                matrix.extend([row for row in page_matrix if isinstance(row, list)])
+
+        columns = [
+            {"kind": "dimension", **dimension}
+            for dimension in dimensions
+        ] + [
+            {"kind": "measure", **measure}
+            for measure in measures
+        ]
+
+        title = (
+            self._extract_title_from_properties(props)
+            or (layout.get("qMeta") or {}).get("title")
+            or layout.get("title")
+        )
+
+        row_header_title = dimensions[0]["title"] if dimensions else "Linha"
+        pivot_preview = {"column_headers": [], "row_headers": [], "rows": []}
+        rows_output = self._serialize_matrix_rows(matrix, columns)
+        if is_pivot:
+            pivot_preview = self._extract_pivot_table_rows(pivot_pages, row_header_title=row_header_title)
+            rows_output = pivot_preview.get("rows") or []
+            logger.info(
+                "Pivot extraido object_id=%s row_header=%s row_headers=%s column_headers=%s preview_rows=%s",
+                object_id,
+                row_header_title,
+                (pivot_preview.get("row_headers") or [])[:10],
+                (pivot_preview.get("column_headers") or [])[:20],
+                (rows_output or [])[:3],
+            )
+
+        return {
+            "id": object_id,
+            "type": "hypercube",
+            "object_type": raw_object_type or object_type,
+            "title": title,
+            "dimensions": dimensions,
+            "measures": measures,
+            "q_size": {"qcx": size.get("qcx"), "qcy": size.get("qcy")},
+            "data_pages": data_pages,
+            "pivot_data_pages": pivot_pages,
+            "data_source": data_source,
+            "is_pivot": is_pivot,
+            "data_matrix": [
+                [self._serialize_matrix_cell(cell) for cell in row]
+                for row in matrix
+            ],
+            "pivot_preview": pivot_preview,
+            "rows": rows_output,
+        }
 
     def get_kpi_info(self, object_id: str) -> Dict[str, Any]:
         props = self._get_object_properties(object_id)
