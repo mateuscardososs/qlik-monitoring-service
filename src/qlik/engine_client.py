@@ -128,7 +128,6 @@ class QlikEngineClient:
         "waterfallchart",
     ]
     KPI_TYPES = {"kpi"}
-    FILTERPANE_TYPES = {"filterpane", "filter-pane"}
 
     def __init__(
         self,
@@ -656,53 +655,6 @@ class QlikEngineClient:
         logger.info("Limpando selecoes do app atual")
         self._send_request("ClearAll", {}, handle=self._require_doc_handle())
 
-    def _normalize_selection_token(self, value: Any) -> str:
-        return str(value or "").strip().lower()
-
-    def _value_matches_cell(self, desired_value: Any, cell: Dict[str, Any]) -> bool:
-        wanted = self._normalize_selection_token(desired_value)
-        if not wanted:
-            return False
-
-        text = self._normalize_selection_token(cell.get("qText"))
-        if text and text == wanted:
-            return True
-
-        qnum = cell.get("qNum")
-        if qnum not in (None, ""):
-            num_as_str = self._normalize_selection_token(str(qnum))
-            if num_as_str == wanted:
-                return True
-            try:
-                as_float = float(qnum)
-                normalized_num = str(int(as_float)) if as_float.is_integer() else str(as_float)
-                if self._normalize_selection_token(normalized_num) == wanted:
-                    return True
-            except Exception:
-                pass
-
-        return False
-
-    def _create_list_session_object(self, field_name: str, state_name: str) -> Dict[str, Any]:
-        result = self._send_request(
-            "CreateSessionObject",
-            {
-                "qInfo": {"qType": "tmp-selection-list"},
-                "qListObjectDef": {
-                    "qStateName": state_name,
-                    "qDef": {"qFieldDefs": [field_name]},
-                    "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 5000, "qWidth": 1}],
-                },
-            },
-            handle=self._require_doc_handle(),
-        )
-        handle = (result.get("qReturn") or {}).get("qHandle")
-        if handle is None:
-            raise RuntimeError(f"Falha ao criar list object para campo '{field_name}'")
-        layout = self._send_request("GetLayout", {}, handle=handle).get("qLayout", {})
-        qid = (layout.get("qInfo") or {}).get("qId") if isinstance(layout, dict) else None
-        return {"handle": handle, "id": qid, "layout": layout}
-
     def _destroy_session_object_if_possible(self, object_id: Optional[str]) -> None:
         if not object_id:
             return
@@ -711,71 +663,10 @@ class QlikEngineClient:
         except Exception:
             logger.debug("Falha ao destruir session object qId=%s", object_id)
 
-    def _extract_list_object_cells(self, list_layout: Dict[str, Any]) -> List[Dict[str, Any]]:
-        list_obj = list_layout.get("qListObject") if isinstance(list_layout, dict) else {}
-        pages = (list_obj or {}).get("qDataPages") or []
-        cells: List[Dict[str, Any]] = []
-        for page in pages:
-            for row in (page.get("qMatrix") or []):
-                if not isinstance(row, list):
-                    continue
-                for cell in row:
-                    if isinstance(cell, dict):
-                        cells.append(cell)
-        return cells
-
-    def _select_field_via_list_object(self, field_name: str, values: List[Any], state_name: str) -> Dict[str, Any]:
-        session_obj = self._create_list_session_object(field_name, state_name)
-        handle = session_obj["handle"]
-        session_id = session_obj.get("id")
-        try:
-            cells = self._extract_list_object_cells(session_obj.get("layout") or {})
-            selected_elem_numbers: List[int] = []
-            for cell in cells:
-                elem = cell.get("qElemNumber")
-                if not isinstance(elem, int):
-                    continue
-                if any(self._value_matches_cell(value, cell) for value in values):
-                    selected_elem_numbers.append(elem)
-
-            if not selected_elem_numbers:
-                return {"selected": False, "matched_count": 0, "matched_values": []}
-
-            self._send_request(
-                "SelectListObjectValues",
-                {
-                    "qPath": "/qListObjectDef",
-                    "qValues": selected_elem_numbers,
-                    "qToggleMode": False,
-                    "qSoftLock": False,
-                },
-                handle=handle,
-            )
-
-            matched_values = [
-                {"qText": cell.get("qText"), "qNum": cell.get("qNum"), "qState": cell.get("qState")}
-                for cell in cells
-                if isinstance(cell.get("qElemNumber"), int) and cell.get("qElemNumber") in selected_elem_numbers
-            ]
-            return {"selected": True, "matched_count": len(selected_elem_numbers), "matched_values": matched_values}
-        finally:
-            self._destroy_session_object_if_possible(session_id)
-
     def get_current_selections(self) -> List[Dict[str, Any]]:
-        result = self._send_request(
-            "CreateSessionObject",
-            {"qInfo": {"qType": "tmp-selection-object"}, "qSelectionObjectDef": {}},
-            handle=self._require_doc_handle(),
-        )
-        handle = (result.get("qReturn") or {}).get("qHandle")
-        if handle is None:
-            return []
-        layout = self._send_request("GetLayout", {}, handle=handle).get("qLayout", {})
-        session_id = ((layout.get("qInfo") or {}).get("qId")) if isinstance(layout, dict) else None
-        try:
-            selections = ((layout.get("qSelectionObject") or {}).get("qSelections")) or []
+        def _normalize(items: Any) -> List[Dict[str, Any]]:
             output: List[Dict[str, Any]] = []
-            for item in selections:
+            for item in (items or []):
                 if not isinstance(item, dict):
                     continue
                 output.append(
@@ -786,62 +677,304 @@ class QlikEngineClient:
                     }
                 )
             return output
-        finally:
-            self._destroy_session_object_if_possible(session_id)
 
-    def log_filterpane_field_diagnostics(self, target_fields: List[str]) -> None:
-        normalized_targets = [self._normalize_selection_token(value) for value in target_fields if str(value or "").strip()]
-        if not normalized_targets:
-            return
+        def _via_selection_session_object(definition: Dict[str, Any], label: str) -> Optional[List[Dict[str, Any]]]:
+            session_id: Optional[str] = None
+            try:
+                result = self._send_request("CreateSessionObject", definition, handle=self._require_doc_handle())
+                handle = (result.get("qReturn") or {}).get("qHandle")
+                if handle is None:
+                    return []
+                layout = self._send_request("GetLayout", {}, handle=handle).get("qLayout", {})
+                session_id = ((layout.get("qInfo") or {}).get("qId")) if isinstance(layout, dict) else None
+                selections = ((layout.get("qSelectionObject") or {}).get("qSelections")) or []
+                return _normalize(selections)
+            except Exception as exc:
+                logger.debug("%s falhou: %s", label, exc)
+                return None
+            finally:
+                self._destroy_session_object_if_possible(session_id)
+
+        # 1) Preferencia: método direto do Doc quando disponível
         try:
-            result = self._send_request(
-                "GetObjects",
-                {
-                    "qOptions": {
-                        "qTypes": list(self.FILTERPANE_TYPES),
-                        "qIncludeSessionObjects": False,
-                        "qData": {"title": "/qMetaDef/title"},
-                    }
-                },
+            direct = self._send_request("GetCurrentSelections", {"qStateName": "$"}, handle=self._require_doc_handle())
+            selections = ((direct.get("qSelectionObject") or {}).get("qSelections")) or direct.get("qSelections") or []
+            return _normalize(selections)
+        except Exception as exc:
+            logger.debug("GetCurrentSelections direto falhou: %s", exc)
+
+        # 2) Fallback: session object qSelectionObjectDef (forma estrita)
+        strict = _via_selection_session_object(
+            {
+                "qInfo": {"qType": "CurrentSelections"},
+                "qSelectionObjectDef": {"qStateName": "$"},
+            },
+            "CreateSessionObject(CurrentSelections)",
+        )
+        if strict is not None:
+            return strict
+
+        # 3) Fallback compatibilidade: forma antiga
+        compat = _via_selection_session_object(
+            {"qInfo": {"qType": "tmp-selection-object"}, "qSelectionObjectDef": {}},
+            "CreateSessionObject(tmp-selection-object)",
+        )
+        return compat if compat is not None else []
+
+    def _log_selection_diagnostics_after_filter(self, field: str, values: List[Any], state_name: str) -> None:
+        try:
+            selections = self.get_current_selections()
+        except Exception as exc:
+            logger.warning("Falha ao ler selecoes atuais apos filtro field=%s: %s", field, exc)
+            return
+
+        normalized_field = str(field or "").strip().lower()
+        target = None
+        for item in selections:
+            if str(item.get("field") or "").strip().lower() == normalized_field:
+                target = item
+                break
+
+        logger.info(
+            "Selection state after filter state=%s field=%s expected_values=%s target_field_selected=%s target_selection=%s all_selections=%s",
+            state_name,
+            field,
+            values,
+            bool(target),
+            target,
+            selections,
+        )
+        tracked_fields = [
+            value.strip()
+            for value in str(
+                os.getenv(
+                    "DIAG_TRACK_FIELDS",
+                    "Projeto,Worklog anoReportado,Worklog mesReportado",
+                )
+            ).split(",")
+            if value.strip()
+        ]
+        active_by_tracked: Dict[str, Any] = {}
+        for tracked in tracked_fields:
+            tracked_norm = tracked.lower()
+            match = None
+            for item in selections:
+                if str(item.get("field") or "").strip().lower() == tracked_norm:
+                    match = item
+                    break
+            active_by_tracked[tracked] = {"active": bool(match), "selection": match}
+        logger.info(
+            "Selection tracked fields state=%s field=%s tracked=%s",
+            state_name,
+            field,
+            active_by_tracked,
+        )
+
+        diag_kpi_default = "mRAdwgV"
+        diag_pivot_default = "JQEwDK"
+        diag_kpi_ids = [
+            value.strip()
+            for value in str(os.getenv("DIAG_SELECTION_KPI_IDS", diag_kpi_default)).split(",")
+            if value.strip()
+        ]
+        diag_pivot_ids = [
+            value.strip()
+            for value in str(os.getenv("DIAG_SELECTION_PIVOT_IDS", diag_pivot_default)).split(",")
+            if value.strip()
+        ]
+
+        for object_id in diag_kpi_ids:
+            try:
+                value = self.get_kpi_value(object_id)
+                logger.info(
+                    "Selection diagnostic KPI state=%s field=%s object_id=%s qText=%s qNum=%s",
+                    state_name,
+                    field,
+                    object_id,
+                    value.get("qText"),
+                    value.get("qNum"),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Falha no diagnostico KPI apos filtro state=%s field=%s object_id=%s: %s",
+                    state_name,
+                    field,
+                    object_id,
+                    exc,
+                )
+
+        for object_id in diag_pivot_ids:
+            try:
+                data = self.get_hypercube_data(object_id, max_rows=3, max_cols=20)
+                rows = data.get("rows") or []
+                logger.info(
+                    "Selection diagnostic pivot state=%s field=%s object_id=%s rows=%s first_row=%s",
+                    state_name,
+                    field,
+                    object_id,
+                    len(rows),
+                    rows[0] if rows else None,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Falha no diagnostico pivot apos filtro state=%s field=%s object_id=%s: %s",
+                    state_name,
+                    field,
+                    object_id,
+                    exc,
+                )
+
+    def _normalize_selection_value(self, value: Any) -> str:
+        return str(value or "").strip().lower()
+
+    def _is_field_active_in_selections(self, selections: List[Dict[str, Any]], field: str) -> bool:
+        normalized_field = self._normalize_selection_value(field)
+        for item in selections:
+            if self._normalize_selection_value(item.get("field")) == normalized_field:
+                return True
+        return False
+
+    def _diagnose_selection_via_field_handle(
+        self,
+        *,
+        field: str,
+        values: List[Any],
+        state_name: str,
+        original_error: Exception,
+    ) -> None:
+        """
+        Legacy fallback for diagnostics only.
+        Must not be used as the primary filter path.
+        """
+        try:
+            field_res = self._send_request(
+                "GetField",
+                {"qFieldName": field, "qStateName": state_name},
                 handle=self._require_doc_handle(),
             )
-        except Exception as exc:
-            logger.warning("Falha ao listar filter panes para diagnostico: %s", exc)
-            return
+            field_handle = field_res.get("qReturn", {}).get("qHandle")
+            if field_handle is None:
+                logger.error(
+                    "Selection fallback diagnostics failed state=%s field=%s reason=%s primary_error=%s",
+                    state_name,
+                    field,
+                    "field_handle_missing",
+                    original_error,
+                )
+                return
 
-        qlist = result.get("qList") if isinstance(result, dict) else None
-        items = (qlist.get("qItems") or []) if isinstance(qlist, dict) else []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            obj_id = str(((item.get("qInfo") or {}).get("qId")) or "").strip()
-            if not obj_id:
-                continue
+            q_field_values = [{"qText": str(v)} for v in values]
+            result = self._send_request(
+                "SelectValues",
+                {"qFieldValues": q_field_values, "qToggleMode": False, "qSoftLock": False},
+                handle=field_handle,
+            )
+            logger.error(
+                "Selection fallback diagnostics executed state=%s field=%s values=%s result=%s primary_error=%s",
+                state_name,
+                field,
+                values,
+                result,
+                original_error,
+            )
+        except Exception as fallback_exc:
+            logger.error(
+                "Selection fallback diagnostics failed state=%s field=%s primary_error=%s fallback_error=%s",
+                state_name,
+                field,
+                original_error,
+                fallback_exc,
+            )
+
+    def _apply_selection_via_list_object(
+        self,
+        *,
+        field: str,
+        values: List[Any],
+        state_name: str,
+    ) -> Dict[str, Any]:
+        session_object_id: Optional[str] = None
+        try:
+            create_payload = {
+                "qProp": {
+                    "qInfo": {"qType": "filter-list"},
+                    "qListObjectDef": {
+                        "qStateName": state_name,
+                        "qDef": {"qFieldDefs": [field]},
+                        "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 1000, "qWidth": 1}],
+                    },
+                }
+            }
             try:
-                props = self._get_object_properties(obj_id)
-            except Exception:
-                continue
-            list_def = props.get("qListObjectDef") or {}
-            qdef = list_def.get("qDef") if isinstance(list_def.get("qDef"), dict) else {}
-            field_defs = [str(value).strip() for value in (qdef.get("qFieldDefs") or []) if str(value).strip()]
-            lower_defs = [value.lower() for value in field_defs]
-            matched = [value for value in field_defs if value.lower() in normalized_targets]
-            title = ((props.get("qMetaDef") or {}).get("title") or (item.get("qData") or {}).get("title"))
-            if matched:
-                logger.info(
-                    "Filter pane encontrado object_id=%s title=%s field_defs=%s matched_targets=%s",
-                    obj_id,
-                    title,
-                    field_defs,
-                    matched,
+                created = self._send_request(
+                    "CreateSessionObject",
+                    create_payload,
+                    handle=self._require_doc_handle(),
                 )
-            elif any(any(target in field for target in normalized_targets) for field in lower_defs):
-                logger.info(
-                    "Filter pane proximo object_id=%s title=%s field_defs=%s",
-                    obj_id,
-                    title,
-                    field_defs,
+            except Exception as exc:
+                logger.error(
+                    "CreateSessionObject failed for list object field=%s state=%s payload=%s error=%s",
+                    field,
+                    state_name,
+                    json.dumps(create_payload, ensure_ascii=False),
+                    exc,
                 )
+                raise
+            list_handle = (created.get("qReturn") or {}).get("qHandle")
+            if list_handle is None:
+                raise RuntimeError("Engine did not return a handle for qListObjectDef")
+
+            layout = self._send_request("GetLayout", {}, handle=list_handle).get("qLayout", {})
+            session_object_id = (layout.get("qInfo") or {}).get("qId")
+            list_object = layout.get("qListObject") or {}
+            pages = list_object.get("qDataPages") or []
+
+            expected = {self._normalize_selection_value(value) for value in values}
+            matched_elem_numbers: List[int] = []
+            for page in pages:
+                for row in page.get("qMatrix") or []:
+                    if not isinstance(row, list):
+                        continue
+                    for cell in row:
+                        if not isinstance(cell, dict):
+                            continue
+                        elem = cell.get("qElemNumber")
+                        if not isinstance(elem, int):
+                            continue
+                        qtext = self._normalize_selection_value(cell.get("qText"))
+                        if qtext in expected:
+                            matched_elem_numbers.append(elem)
+
+            if not matched_elem_numbers:
+                sample_values = [
+                    {
+                        "qText": cell.get("qText"),
+                        "qNum": cell.get("qNum"),
+                        "qState": cell.get("qState"),
+                        "qElemNumber": cell.get("qElemNumber"),
+                    }
+                    for page in pages
+                    for row in (page.get("qMatrix") or [])
+                    if isinstance(row, list)
+                    for cell in row
+                    if isinstance(cell, dict)
+                ][:20]
+                raise RuntimeError(
+                    f"No qElemNumber found for expected qText values in field '{field}'. sample_values={sample_values}"
+                )
+
+            return self._send_request(
+                "SelectListObjectValues",
+                {
+                    "qPath": "/qListObjectDef",
+                    "qValues": matched_elem_numbers,
+                    "qToggleMode": False,
+                    "qSoftLock": False,
+                },
+                handle=list_handle,
+            )
+        finally:
+            self._destroy_session_object_if_possible(session_object_id)
 
     def apply_selections(
         self,
@@ -851,8 +984,8 @@ class QlikEngineClient:
         state_name: str = "$",
     ) -> None:
         """
-        Aplica seleções no app atual.
-        selections: [{"field": "Instância", "values": ["1G"]}, ...]
+        Applies selections in the current app.
+        selections: [{"field": "Instancia", "values": ["1G"]}, ...]
         """
         if not selections:
             return
@@ -860,7 +993,7 @@ class QlikEngineClient:
         if clear_first:
             self.clear_all()
 
-        doc_handle = self._require_doc_handle()
+        self._require_doc_handle()
 
         for sel in selections:
             if not isinstance(sel, dict):
@@ -871,7 +1004,7 @@ class QlikEngineClient:
 
             if not field or not isinstance(values, list) or not values:
                 logger.info(
-                    "Selecao ignorada por configuracao invalida field=%s values=%s",
+                    "Selection ignored due to invalid config field=%s values=%s",
                     field,
                     values,
                 )
@@ -879,71 +1012,47 @@ class QlikEngineClient:
 
             logger.info("Applying filter state=%s field=%s values=%s", state_name, field, values)
 
-            list_result = {"selected": False}
             try:
-                list_result = self._select_field_via_list_object(field, values, state_name)
-                if list_result.get("selected"):
-                    logger.info(
-                        "Selection applied via list object state=%s field=%s matched_count=%s matched_values=%s",
-                        state_name,
-                        field,
-                        list_result.get("matched_count"),
-                        list_result.get("matched_values"),
-                    )
-                else:
-                    logger.info(
-                        "List object nao encontrou valores para field=%s values=%s; tentando fallback GetField.SelectValues",
-                        field,
-                        values,
-                    )
-            except Exception as list_exc:
-                logger.warning(
-                    "Falha na selecao via list object field=%s motivo=%s; usando fallback GetField.SelectValues",
-                    field,
-                    list_exc,
+                result = self._apply_selection_via_list_object(
+                    field=field,
+                    values=values,
+                    state_name=state_name,
                 )
 
-            if not list_result.get("selected"):
-                field_res = self._send_request(
-                    "GetField",
-                    {"qFieldName": field, "qStateName": state_name},
-                    handle=doc_handle,
-                )
-                field_handle = field_res.get("qReturn", {}).get("qHandle")
-                if field_handle is None:
-                    logger.error(
-                        "Selection failed state=%s field=%s motivo=%s",
-                        state_name,
-                        field,
-                        "field_handle_ausente",
+                current_selections = self.get_current_selections()
+                field_active = self._is_field_active_in_selections(current_selections, field)
+                if not field_active:
+                    raise RuntimeError(
+                        "Selection did not become active in current selections "
+                        f"(field={field}, state={state_name}, current_selections={current_selections})"
                     )
-                    raise RuntimeError(f"Engine não retornou handle para o campo '{field}'")
 
-                q_field_values = [{"qText": str(v)} for v in values]
-                result = self._send_request(
-                    "SelectValues",
-                    {"qFieldValues": q_field_values, "qToggleMode": False, "qSoftLock": False},
-                    handle=field_handle,
-                )
                 logger.info(
-                    "Selection applied via fallback GetField.SelectValues state=%s field=%s values=%s result=%s",
+                    "Selection applied successfully state=%s field=%s values=%s result=%s",
                     state_name,
                     field,
                     values,
                     result,
                 )
-
-            current = self.get_current_selections()
-            current_for_field = [
-                item for item in current if self._normalize_selection_token(item.get("field")) == self._normalize_selection_token(field)
-            ]
-            logger.info(
-                "Selection state after filter state=%s field=%s active_selection=%s all_selections=%s",
-                state_name,
-                field,
-                current_for_field,
-                current,
-            )
+            except Exception as exc:
+                self._diagnose_selection_via_field_handle(
+                    field=field,
+                    values=values,
+                    state_name=state_name,
+                    original_error=exc,
+                )
+                logger.error(
+                    "Selection failed state=%s field=%s values=%s error=%s",
+                    state_name,
+                    field,
+                    values,
+                    exc,
+                )
+                raise RuntimeError(
+                    f"Failed to apply filter for field '{field}' with values {values}: {exc}"
+                ) from exc
+            finally:
+                self._log_selection_diagnostics_after_filter(field, values, state_name)
 
     def _expression_has_set_analysis(self, expression: Any) -> bool:
         if expression is None:

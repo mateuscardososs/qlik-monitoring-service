@@ -213,12 +213,6 @@ def capture_semantic_snapshot(
         engine_client.log_field_name_diagnostics(
             ["Projeto", "Ano Reportado", "Mês Reportado"]
         )
-        selection_fields = [
-            str(item.get("field")).strip()
-            for item in (baseline_selections or [])
-            if isinstance(item, dict) and str(item.get("field") or "").strip()
-        ]
-        engine_client.log_filterpane_field_diagnostics(selection_fields)
     except Exception as exc:
         logger.exception("Falha ao abrir app %s do painel %s: %s", app_id, panel_id, exc)
         return {}
