@@ -231,7 +231,7 @@ def capture_semantic_snapshot(
                         panel_id,
                         len(baseline_selections),
                     )
-                    engine_client.apply_selections(baseline_selections, clear_first=False)
+                    engine_client.apply_selections(baseline_selections, clear_first=True)
                 result["baseline"] = _capture_objects_current_state(
                     objects=objects,
                     engine_client=engine_client,
