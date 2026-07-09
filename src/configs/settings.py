@@ -133,6 +133,12 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     log_format: str = Field(default="json", alias="LOG_FORMAT")
 
+    # Admin web interno
+    admin_username: Optional[str] = Field(default=None, alias="ADMIN_USERNAME")
+    admin_password: Optional[str] = Field(default=None, alias="ADMIN_PASSWORD")
+    admin_secret_key: Optional[str] = Field(default=None, alias="ADMIN_SECRET_KEY")
+    admin_cookie_secure: Optional[bool] = Field(default=None, alias="ADMIN_COOKIE_SECURE")
+
     def __init__(self, **values: object) -> None:
         # Carrega o .env uma vez, respeitando o CWD (útil pra rodar scripts)
         dotenv_path = find_dotenv(usecwd=True)
@@ -175,6 +181,9 @@ class Settings(BaseSettings):
         "smtp_username",
         "smtp_password",
         "email_from_address",
+        "admin_username",
+        "admin_password",
+        "admin_secret_key",
         mode="before",
     )
     @classmethod

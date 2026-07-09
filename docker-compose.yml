@@ -7,11 +7,23 @@ x-qvf-volume: &qvf-volume
   read_only: true
 
 services:
-  webhook:
+  migrator:
     build:
       context: .
       dockerfile: Dockerfile.webhook
-    container_name: webhook
+    container_name: qlik-monitor-migrator
+    command: ["alembic", "upgrade", "head"]
+    env_file:
+      - .env
+    volumes:
+      - sqlite_data:/data
+    restart: "no"
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.webhook
+    container_name: qlik-monitor-web
     env_file:
       - .env
     ports:
@@ -21,22 +33,48 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
     volumes:
       - sqlite_data:/data
       - *qvf-volume
     restart: unless-stopped
 
-  scanner:
+  watcher:
     build:
       context: .
       dockerfile: Dockerfile.scanner
-    container_name: scanner
+    container_name: qlik-monitor-watcher
+    command: ["python", "-m", "qlik.watch"]
     environment:
-      - WEBHOOK_URL=http://webhook:8000/enviar
+      - WEBHOOK_URL=http://web:8000/enviar
     env_file:
       - .env
     depends_on:
-      webhook:
+      migrator:
+        condition: service_completed_successfully
+      web:
+        condition: service_healthy
+    volumes:
+      - sqlite_data:/data
+      - *qvf-volume
+    restart: unless-stopped
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile.scanner
+    container_name: qlik-monitor-scheduler
+    command: ["python", "-m", "qlik.scheduler"]
+    environment:
+      - WEBHOOK_URL=http://web:8000/enviar
+    env_file:
+      - .env
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      web:
         condition: service_healthy
     volumes:
       - sqlite_data:/data

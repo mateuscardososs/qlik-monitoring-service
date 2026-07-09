@@ -19,6 +19,7 @@ def get_panel_config(db: Session, panel_id: int) -> Dict[str, Any]:
     objects: List[PanelObject] = (
         db.query(PanelObject)
         .filter(PanelObject.panel_id == panel_id)
+        .filter(PanelObject.is_active.is_(True))
         .order_by(PanelObject.position)
         .all()
     )

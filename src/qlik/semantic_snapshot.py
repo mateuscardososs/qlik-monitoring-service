@@ -210,9 +210,9 @@ def capture_semantic_snapshot(
     # 2) Abre app uma vez
     try:
         engine_client.open_doc(app_id)
-        engine_client.log_field_name_diagnostics(
-            ["Projeto", "Ano Reportado", "Mês Reportado"]
-        )
+        diagnostics = getattr(engine_client, "log_field_name_diagnostics", None)
+        if callable(diagnostics):
+            diagnostics(["Projeto", "Ano Reportado", "Mês Reportado"])
     except Exception as exc:
         logger.exception("Falha ao abrir app %s do painel %s: %s", app_id, panel_id, exc)
         return {}
@@ -231,7 +231,10 @@ def capture_semantic_snapshot(
                         panel_id,
                         len(baseline_selections),
                     )
-                    engine_client.apply_selections(baseline_selections, clear_first=True)
+                    engine_client.apply_selections(
+                        baseline_selections,
+                        clear_first=not clear_before_baseline,
+                    )
                 result["baseline"] = _capture_objects_current_state(
                     objects=objects,
                     engine_client=engine_client,

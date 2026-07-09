@@ -12,6 +12,7 @@ app.db
 coverage.xml
 htmlcov/
 .env*
+!.env.example
 *.pem
 *.key
 *.crt

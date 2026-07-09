@@ -259,6 +259,8 @@ def _build_payload(
     authorized_contacts: Iterable[Dict[str, Optional[str]]],
     semantic_snapshot: Optional[Dict[str, Any]] = None,
     semantic_diff: Optional[List[str]] = None,
+    notification_channel: Optional[str] = None,
+    rule_object_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Wrapper para manter compatibilidade com scheduler/tests."""
     return build_webhook_payload(
@@ -266,6 +268,8 @@ def _build_payload(
         authorized_contacts,
         semantic_snapshot=semantic_snapshot,
         semantic_diff=semantic_diff,
+        notification_channel=notification_channel,
+        rule_object_id=rule_object_id,
     )
 
 

@@ -1,5 +1,59 @@
 # Monitor QVF via WhatsApp & Email
 
+## Operacao admin atualizada
+
+URL do admin: `http://localhost:8000/admin`.
+
+Configuracao minima no `.env`:
+- `DATABASE_URL=sqlite:////data/app.db` para uso no Docker Compose padrao.
+- `ADMIN_USERNAME`, `ADMIN_PASSWORD` e `ADMIN_SECRET_KEY`.
+- `SCANNER_TOKEN` para proteger o webhook `/enviar`.
+- Variaveis Qlik, WhatsApp e SMTP conforme o ambiente real.
+- Em HTTPS/producao, use `ENV=prod` ou `ADMIN_COOKIE_SECURE=true`.
+
+Subida completa:
+```bash
+docker compose up -d --build
+```
+
+Servicos do Compose:
+- `migrator`: executa `alembic upgrade head` antes dos demais servicos.
+- `web`: FastAPI, webhook `/enviar` e interface administrativa.
+- `watcher`: monitora Qlik Engine e envia payloads ao webhook.
+- `scheduler`: processa regras de notificacao e `schedule_cron` dos paineis.
+
+Para rodar migrations manualmente:
+```bash
+docker compose run --rm migrator
+```
+
+Fluxo pela tela:
+1. Entre em `/admin` e faca login.
+2. Cadastre um painel em **Paineis** com nome, `file_name` e `qlik_app_id`.
+3. Use **Testar Qlik** para validar a conexao com o app.
+4. Em **Objetos**, escolha o painel e use **Buscar no Qlik** para importar objetos.
+5. Cadastre contatos em **Contatos** com telefone, e-mail e canal preferido.
+6. Em **Recebimento**, vincule contatos ao painel.
+7. Em **Regras**, configure frequencia, intervalo, objeto e canal.
+8. Acompanhe entregas em **Historico** e processos em **Status**.
+
+Regras e canais:
+- Regra inativa, painel inativo ou objeto inativo nao executa.
+- Se a regra define canal, esse canal prevalece.
+- Se a regra nao define canal, vale o canal preferido do contato.
+- Cron por regra ainda nao esta habilitado; use frequencia/intervalo na regra ou `schedule_cron` no painel.
+
+Diagnostico:
+- `docker compose ps` mostra se `web`, `watcher` e `scheduler` estao em execucao.
+- `docker compose logs -f web watcher scheduler` mostra falhas de webhook, Qlik e envio.
+- A tela **Status** mostra ultimas execucoes registradas em `system_runs`.
+- A tela **Historico** mostra quem recebeu, por qual canal, quando e se houve erro.
+
+Seguranca:
+- `ADMIN_SECRET_KEY` e obrigatorio e separado de `SCANNER_TOKEN`.
+- O cookie admin usa `SameSite=Lax`; em producao/HTTPS tambem deve usar `secure`.
+- A protecao CSRF e basica para uso interno. Publique a area admin somente em rede confiavel ou atras de VPN/proxy autenticado.
+
 Pipeline em Python 3.11+ que monitora arquivos `.qvf`, calcula diffs estruturados, resume mudanças com Gemini e envia notificações por WhatsApp Cloud API e e-mail. Inclui scanner, webhook FastAPI, agendador e scripts utilitários.
 
 ## Estrutura do Projeto

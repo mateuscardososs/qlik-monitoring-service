@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Qlik Monitor Admin</title>
+    <link rel="stylesheet" href="/admin/static/admin.css" />
+  </head>
+  <body>
+    <main id="login" class="login-shell">
+      <form class="login-card" id="login-form">
+        <h1>Qlik Monitor</h1>
+        <p>Área administrativa interna</p>
+        <label>Usuário<input name="username" autocomplete="username" required /></label>
+        <label>Senha<input name="password" type="password" autocomplete="current-password" required /></label>
+        <button type="submit">Entrar</button>
+        <div class="form-error" id="login-error"></div>
+      </form>
+    </main>
+
+    <main id="app" class="app-shell hidden">
+      <aside class="sidebar">
+        <div>
+          <strong>Qlik Monitor</strong>
+          <span id="admin-user"></span>
+        </div>
+        <nav>
+          <button data-view="dashboard" class="active">Dashboard</button>
+          <button data-view="panels">Painéis</button>
+          <button data-view="objects">Objetos</button>
+          <button data-view="contacts">Contatos</button>
+          <button data-view="permissions">Recebimento</button>
+          <button data-view="rules">Regras</button>
+          <button data-view="history">Histórico</button>
+          <button data-view="status">Status</button>
+        </nav>
+        <button id="logout" class="secondary">Sair</button>
+      </aside>
+
+      <section class="content">
+        <header>
+          <h2 id="view-title">Dashboard</h2>
+          <button id="refresh" class="secondary">Atualizar</button>
+        </header>
+        <div id="notice"></div>
+        <section id="view"></section>
+      </section>
+    </main>
+
+    <script src="/admin/static/admin.js"></script>
+  </body>
+</html>

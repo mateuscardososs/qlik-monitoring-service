@@ -20,18 +20,21 @@ from qlik.semantic_snapshot import capture_semantic_snapshot
 from qlik.semantic_diff import compute_semantic_diff
 from qlik.scanner import _get_authorized_contacts
 from utils.repo import Repo
-from utils.database import get_session, init_engine
+from utils.database import PanelObject, get_session, init_engine
+from utils.system_status import finish_run, start_run
 
 logger = logging.getLogger("watch_engine")
 
 
-def _snapshot_from_engine(engine: QlikEngineClient, app_id: str) -> Dict[str, Any]:
+def _snapshot_from_engine(engine: QlikEngineClient, app_id: str, object_id: str | None = None) -> Dict[str, Any]:
     """
     Monta um snapshot simples a partir da Engine API.
 
     Ajuste o conteúdo conforme os métodos disponíveis no QlikEngineClient.
     """
     objects = engine.list_kpi_objects(app_id)
+    if object_id:
+        objects = [obj for obj in objects if str(obj.get("id") or "") == object_id]
 
     captured_at = datetime.now(timezone.utc).isoformat()
     manifest: list[Dict[str, Any]] = []
@@ -53,6 +56,53 @@ def _snapshot_from_engine(engine: QlikEngineClient, app_id: str) -> Dict[str, An
         "source": "engine",
         "app_id": app_id,
     }
+
+
+def _semantic_entry_matches(value: Any, object_id: str) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if str(value.get("id") or "") == object_id:
+        return True
+    nested = value.get("value")
+    if isinstance(nested, dict) and str(nested.get("id") or "") == object_id:
+        return True
+    return False
+
+
+def _filter_semantic_snapshot(snapshot: Dict[str, Any] | None, object_id: str | None) -> Dict[str, Any] | None:
+    if not snapshot or not object_id:
+        return snapshot
+
+    def _filter_map(data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        return {
+            key: value
+            for key, value in data.items()
+            if str(key) == object_id or _semantic_entry_matches(value, object_id)
+        }
+
+    output: Dict[str, Any] = {}
+    for key, value in snapshot.items():
+        if key == "baseline":
+            output[key] = _filter_map(value)
+        elif key == "scenarios" and isinstance(value, dict):
+            output[key] = {name: _filter_map(items) for name, items in value.items()}
+        else:
+            output[key] = value
+    return output
+
+
+def _rule_object_is_active(repo: Repo, panel_id: int, object_id: str | None) -> bool:
+    if not object_id:
+        return True
+    row = (
+        repo.session.query(PanelObject)
+        .filter(PanelObject.panel_id == panel_id)
+        .filter(PanelObject.object_id == object_id)
+        .one_or_none()
+    )
+    return bool(row and row.is_active)
 
 
 def _should_fire(rule, now: datetime) -> bool:
@@ -105,6 +155,9 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
     """
     repo = Repo()
     engine = QlikEngineClient(settings)
+    run_id = start_run("watcher")
+    run_status = "success"
+    run_error = None
 
     try:
         rules = repo.get_notification_rules()
@@ -116,6 +169,13 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
         )
 
         for rule, panel in rules:
+            rule_object_id = str(getattr(rule, "object_id", "") or "").strip() or None
+            if not _rule_object_is_active(repo, panel.id, rule_object_id):
+                logger.info(
+                    "Regra ignorada porque o objeto esta ausente ou inativo",
+                    extra={"panel_id": panel.id, "panel_name": panel.name, "object_id": rule_object_id},
+                )
+                continue
             rule_details = _rule_decision_details(rule, now)
             logger.info(
                 "Avaliando regra do painel panel_id=%s panel_name=%s qlik_app_id=%s last_sent_at=%s interval_seconds=%s delta_seconds=%s should_fire=%s",
@@ -144,7 +204,7 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
             )
 
             try:
-                current_snapshot = _snapshot_from_engine(engine, panel.qlik_app_id)
+                current_snapshot = _snapshot_from_engine(engine, panel.qlik_app_id, object_id=rule_object_id)
             except Exception as exc:
                 logger.exception(
                     "Falha ao obter snapshot da Engine",
@@ -166,6 +226,7 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                 engine_sem = QlikEngineClient(settings)
                 semantic_snapshot = capture_semantic_snapshot(panel.id, engine_sem)
                 if semantic_snapshot:
+                    semantic_snapshot = _filter_semantic_snapshot(semantic_snapshot, rule_object_id)
                     semantic_diff = compute_semantic_diff(previous_semantic, semantic_snapshot)
                     repo.upsert_semantic_snapshot(panel.id, semantic_snapshot)
             except Exception as exc:
@@ -251,6 +312,8 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                 authorized_contacts,
                 semantic_snapshot=semantic_snapshot,
                 semantic_diff=semantic_diff,
+                notification_channel=getattr(rule, "channel", None),
+                rule_object_id=rule_object_id,
             )
             logger.info(
                 "Payload semantico preparado para webhook panel_id=%s semantic_top_keys=%s baseline_keys=%s scenario_names=%s",
@@ -286,14 +349,20 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
             repo.session.commit()
         except Exception:
             repo.session.rollback()
+            run_status = "error"
             raise
 
+    except Exception as exc:
+        run_status = "error"
+        run_error = str(exc)
+        raise
     finally:
         try:
             engine.close()
         except Exception:
             pass
         repo.close()
+        finish_run(run_id, run_status, run_error)
 
 
 def main() -> None:

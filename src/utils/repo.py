@@ -13,6 +13,7 @@ from utils.database import (
     Panel,
     PanelHash,
     PanelNotificationRule,
+    PanelObject,
     PanelSemanticSnapshot,
     PanelSnapshot,
 )
@@ -172,9 +173,12 @@ class Repo:
 
         stmt = (
             select(
+                Contact.id,
                 Contact.phone_e164,
                 Contact.email,
+                Contact.preferred_channel,
                 ContactPanelPermission.permission_level,
+                ContactPanelPermission.summary_mode,
             )
             .join(
                 ContactPanelPermission,
@@ -182,13 +186,18 @@ class Repo:
             )
             .where(ContactPanelPermission.panel_id == panel_id)
             .where(ContactPanelPermission.permission_level.in_(allowed_levels))
+            .where(ContactPanelPermission.is_active.is_(True))
+            .where(Contact.is_active.is_(True))
         )
         results = self.session.execute(stmt).all()
         return [
             {
+                "contact_id": row.id,
                 "phone_e164": row.phone_e164,
                 "email": row.email,
+                "preferred_channel": row.preferred_channel,
                 "permission_level": row.permission_level,
+                "summary_mode": row.summary_mode,
             }
             for row in results
         ]
@@ -265,7 +274,7 @@ class Repo:
 
         stmt = select(PanelNotificationRule, Panel).join(
             Panel, PanelNotificationRule.panel_id == Panel.id
-        )
+        ).where(PanelNotificationRule.is_active.is_(True)).where(Panel.is_active.is_(True))
         return list(self.session.execute(stmt).all())
 
     # ---------------------------------------------------------------------

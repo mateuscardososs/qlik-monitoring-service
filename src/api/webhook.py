@@ -4,18 +4,21 @@ import json
 import logging
 import smtplib
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import anyio
 import httpx
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
+from api.admin import bootstrap_admin, router as admin_router
 from configs.settings import Settings, get_settings, load_settings
 from qlik.notification_service import WebhookNotificationService
 from qlik.panel_metrics_config import get_panel_config
-from utils.database import Panel, PanelSemanticSnapshot, get_session, init_engine
+from utils.database import Contact, NotificationDelivery, Panel, PanelSemanticSnapshot, get_session, init_engine
 
 
 # ----------------------------- Logging --------------------------------- #
@@ -98,6 +101,10 @@ def configure_logging(settings: Settings) -> None:
 
 # ----------------------------- App ------------------------------------- #
 app = FastAPI(title="Webhook Gemini WhatsApp")
+app.include_router(admin_router)
+_ADMIN_STATIC_DIR = Path(__file__).resolve().parent / "admin_static"
+if _ADMIN_STATIC_DIR.exists():
+    app.mount("/admin/static", StaticFiles(directory=str(_ADMIN_STATIC_DIR)), name="admin-static")
 logger = logging.getLogger("webhook")
 
 
@@ -112,6 +119,14 @@ async def _startup() -> None:
     load_settings.cache_clear()
     settings = load_settings()
     configure_logging(settings)
+    try:
+        bootstrap_admin(settings)
+    except Exception as exc:
+        logger.warning(
+            "Bootstrap admin falhou: %s",
+            exc,
+            extra={"panel_id": "-", "panel_name": "-", "hash_prefix": "-"},
+        )
     if not _has_whatsapp_credentials(settings):
         logger.info(
             "Pulando WhatsApp (sem credenciais validas)",
@@ -135,8 +150,10 @@ class PanelInfo(BaseModel):
 
 class ContactInfo(BaseModel):
     model_config = ConfigDict(extra="ignore")
+    contact_id: Optional[int] = None
     phone_e164: Optional[str] = None
     email: Optional[str] = None
+    preferred_channel: Optional[str] = None
     permission_level: Optional[str] = None
 
 
@@ -152,6 +169,8 @@ class WebhookPayload(BaseModel):
     semantic_snapshot: Optional[Dict[str, Any]] = None
     semantic_diff: List[str] = Field(default_factory=list)
     authorized_contacts: List[ContactInfo] = Field(default_factory=list)
+    notification_channel: Optional[str] = None
+    rule_object_id: Optional[str] = None
     instrucoes: Optional[str] = None
 
 
@@ -349,6 +368,131 @@ def _load_semantic_snapshot_from_db(panel_id: int, settings: Settings) -> Dict[s
             .one_or_none()
         )
         return row.data if row else None
+    except Exception:
+        return None
+    finally:
+        session.close()
+
+
+def _resolve_contact_id(contact: ContactInfo, settings: Settings) -> int | None:
+    if contact.contact_id:
+        return contact.contact_id
+    session = _get_db_session(settings)
+    if session is None:
+        return None
+    try:
+        query = session.query(Contact)
+        filters = []
+        if contact.phone_e164:
+            filters.append(Contact.phone_e164 == contact.phone_e164)
+        if contact.email:
+            filters.append(Contact.email == contact.email)
+        if not filters:
+            return None
+        row = query.filter(*filters[:1]).one_or_none() if len(filters) == 1 else query.filter(filters[0] | filters[1]).one_or_none()
+        return row.id if row else None
+    except Exception:
+        return None
+    finally:
+        session.close()
+
+
+def _delivery_status(result: Dict[str, Any]) -> str:
+    status_value = str(result.get("status") or "").lower()
+    if status_value == "ok":
+        return "sent"
+    if status_value.startswith("skipped"):
+        return "error"
+    return "error"
+
+
+def _delivery_error(result: Dict[str, Any]) -> str | None:
+    error = result.get("user_message") or result.get("error") or result.get("details")
+    if not error and str(result.get("status") or "").startswith("skipped"):
+        error = "Canal não configurado corretamente."
+    return str(error)[:4000] if error else None
+
+
+def _record_delivery(
+    *,
+    panel_id: int,
+    panel_object_id: int | None = None,
+    contact: ContactInfo,
+    channel: str,
+    result: Dict[str, Any],
+    summary: str,
+    message: str,
+    settings: Settings,
+) -> None:
+    session = _get_db_session(settings)
+    if session is None:
+        return
+    try:
+        delivery = NotificationDelivery(
+            panel_id=panel_id if panel_id > 0 else None,
+            panel_object_id=panel_object_id,
+            contact_id=_resolve_contact_id(contact, settings),
+            channel=_canonical_channel(channel),
+            status=_delivery_status(result),
+            summary=summary,
+            message=message,
+            error=_delivery_error(result),
+            attempts=int(result.get("attempts") or 1),
+            provider_response=result,
+        )
+        session.add(delivery)
+        session.commit()
+    except Exception:
+        session.rollback()
+    finally:
+        session.close()
+
+
+def _normalize_channel(value: Optional[str]) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if normalized in {"whatsapp", "email", "both"}:
+        return normalized
+    return None
+
+
+def _channels_for_contact(contact: ContactInfo, forced_channel: Optional[str]) -> list[str]:
+    selected = _normalize_channel(forced_channel) or _normalize_channel(contact.preferred_channel)
+    if not selected:
+        if contact.phone_e164 and contact.email:
+            selected = "both"
+        elif contact.phone_e164:
+            selected = "whatsapp"
+        elif contact.email:
+            selected = "email"
+        else:
+            selected = "both"
+    return ["whatsapp", "email"] if selected == "both" else [selected]
+
+
+def _canonical_channel(channel: str) -> str:
+    if channel.startswith("whatsapp"):
+        return "whatsapp"
+    return "email" if channel == "email" else channel
+
+
+def _resolve_panel_object_pk(panel_id: int, object_id: Optional[str], settings: Settings) -> int | None:
+    if not object_id:
+        return None
+    from utils.database import PanelObject
+
+    session = _get_db_session(settings)
+    if session is None:
+        return None
+    try:
+        row = (
+            session.query(PanelObject)
+            .filter(PanelObject.panel_id == panel_id)
+            .filter(PanelObject.object_id == object_id)
+            .one_or_none()
+        )
+        return row.id if row else None
     except Exception:
         return None
     finally:
@@ -1123,27 +1267,42 @@ async def enviar(
 
     contacts = payload.authorized_contacts or []
     if not contacts and settings.destination_phone:
-        contacts = [ContactInfo(phone_e164=settings.destination_phone)]
+        contacts = [ContactInfo(phone_e164=settings.destination_phone, preferred_channel="whatsapp")]
 
+    panel_object_pk = _resolve_panel_object_pk(panel.id, payload.rule_object_id, settings)
     deliveries: List[Dict[str, Any]] = []
     for contact in contacts:
         results: Dict[str, Any] = {}
+        selected_channels = _channels_for_contact(contact, payload.notification_channel)
 
         # WhatsApp
-        if contact.phone_e164 and wa_ok:
+        if "whatsapp" in selected_channels and contact.phone_e164 and wa_ok:
             template_vars = [panel_name, top_lines, resumo[:900], hash_curto, ts_local]
             template_result = await send_whatsapp_template(contact.phone_e164, template_vars, context, settings)
+            template_result["attempts"] = 1
             results["whatsapp_template"] = template_result
             if template_result.get("status") != "ok":
                 text_result = await send_whatsapp_text(
                     contact.phone_e164, panel_name, resumo[:1000], top_lines, hash_curto, ts_local, context, settings
                 )
+                text_result["attempts"] = 2
+                text_result["template_result"] = template_result
                 results["whatsapp_text_fallback"] = text_result
-        elif contact.phone_e164 and not wa_ok:
-            results["whatsapp_template"] = {"status": "skipped_missing_whatsapp_credentials"}
+        elif "whatsapp" in selected_channels and contact.phone_e164 and not wa_ok:
+            results["whatsapp_template"] = {
+                "status": "error",
+                "error": "missing_whatsapp_credentials",
+                "user_message": "WhatsApp não está configurado corretamente.",
+            }
+        elif "whatsapp" in selected_channels and not contact.phone_e164:
+            results["whatsapp_template"] = {
+                "status": "error",
+                "error": "missing_phone",
+                "user_message": "Contato sem telefone para envio por WhatsApp.",
+            }
 
         # Email
-        if contact.email:
+        if "email" in selected_channels and contact.email:
             subject = f"Update: {panel_name}"
 
             object_rows = _extract_object_rows(payload, settings)
@@ -1160,8 +1319,26 @@ async def enviar(
                 "</body></html>"
             )
             results["email"] = await send_email_notification(contact.email, subject, body_html, context, settings)
+        elif "email" in selected_channels and not contact.email:
+            results["email"] = {
+                "status": "error",
+                "error": "missing_email",
+                "user_message": "Contato sem e-mail para envio por e-mail.",
+            }
 
         if results:
+            for channel_name, result in results.items():
+                if isinstance(result, dict):
+                    _record_delivery(
+                        panel_id=panel.id,
+                        panel_object_id=panel_object_pk,
+                        contact=contact,
+                        channel=channel_name,
+                        result=result,
+                        summary=resumo,
+                        message=top_lines,
+                        settings=settings,
+                    )
             deliveries.append({"contact_info": {"phone": contact.phone_e164, "email": contact.email}, "results": results})
 
     logger.info("Processamento concluido", extra=context)

@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, create_engine, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
@@ -20,6 +20,7 @@ class Panel(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     file_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
     qlik_app_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
@@ -38,6 +39,12 @@ class Panel(Base):
         nullable=False,
         server_default=func.now(),
     )
+    updated_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        onupdate=func.now(),
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
     schedule_cron: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, comment="Ex: '0 8 * * *' para 8h todo dia")
     last_scheduled_notification_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -134,8 +141,23 @@ class Contact(Base):
     __tablename__ = "contacts"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     phone_e164: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, unique=True, index=True)
     email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, unique=True, index=True)
+    role: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    department: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    preferred_channel: Mapped[str] = mapped_column(String(20), nullable=False, server_default="both", default="both")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        onupdate=func.now(),
+    )
 
     permissions = relationship(
         "ContactPanelPermission",
@@ -154,6 +176,8 @@ class ContactPanelPermission(Base):
     contact_id: Mapped[int] = mapped_column(ForeignKey("contacts.id"), nullable=False)
     panel_id: Mapped[int] = mapped_column(ForeignKey("panels.id"), nullable=False)
     permission_level: Mapped[str] = mapped_column(String(16), nullable=False)
+    summary_mode: Mapped[str] = mapped_column(String(20), nullable=False, server_default="full", default="full")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
 
     contact: Mapped[Contact] = relationship(back_populates="permissions")
     panel: Mapped[Panel] = relationship(back_populates="permissions")
@@ -168,6 +192,10 @@ class PanelNotificationRule(Base):
     frequency: Mapped[str] = mapped_column(String(32), nullable=False)
     last_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     interval_seconds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    object_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    channel: Mapped[str] = mapped_column(String(20), nullable=False, server_default="both", default="both")
+    cron_expression: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
     send_if_no_change: Mapped[Optional[bool]] = mapped_column(
         Boolean, nullable=True, server_default="false", default=False
     )
@@ -186,6 +214,9 @@ class PanelObject(Base):
     object_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     position: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
+    last_read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_value: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -193,6 +224,68 @@ class PanelObject(Base):
     )
 
     panel: Mapped[Panel] = relationship("Panel", back_populates="panel_objects")
+
+
+class AdminUser(Base):
+    """Internal administrator allowed to access the web admin."""
+
+    __tablename__ = "admin_users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(120), nullable=False, unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        onupdate=func.now(),
+    )
+
+
+class NotificationDelivery(Base):
+    """Auditable delivery attempt for WhatsApp/e-mail notifications."""
+
+    __tablename__ = "notification_deliveries"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    panel_id: Mapped[Optional[int]] = mapped_column(ForeignKey("panels.id"), nullable=True, index=True)
+    panel_object_id: Mapped[Optional[int]] = mapped_column(ForeignKey("panel_objects.id"), nullable=True)
+    contact_id: Mapped[Optional[int]] = mapped_column(ForeignKey("contacts.id"), nullable=True, index=True)
+    channel: Mapped[str] = mapped_column(String(20), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", default=1)
+    provider_response: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    panel: Mapped[Optional[Panel]] = relationship("Panel")
+    contact: Mapped[Optional[Contact]] = relationship("Contact")
+    panel_object: Mapped[Optional[PanelObject]] = relationship("PanelObject")
+
+
+class SystemRun(Base):
+    """Last/previous executions for long-running internal processes."""
+
+    __tablename__ = "system_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    process_name: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    details: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
 
 
 _engine: Engine | None = None

@@ -12,6 +12,8 @@ def build_webhook_payload(
     semantic_snapshot: Optional[Dict[str, Any]] = None,
     semantic_diff: Optional[List[str]] = None,
     instrucoes: Optional[str] = None,
+    notification_channel: Optional[str] = None,
+    rule_object_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Constrói o payload esperado por api.webhook.WebhookPayload.
@@ -32,6 +34,8 @@ def build_webhook_payload(
         "semantic_snapshot": semantic_snapshot,
         "semantic_diff": semantic_diff or [],
         "authorized_contacts": list(authorized_contacts),
+        "notification_channel": notification_channel,
+        "rule_object_id": rule_object_id,
         "instrucoes": instrucoes
         or "Gerar texto breve e executivo com mudanças (de / para) e percentuais.",
     }

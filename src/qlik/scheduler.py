@@ -12,8 +12,9 @@ from configs.settings import PermissionLevel, Settings, load_settings
 from .notification_service import NotificationService, WebhookNotificationService
 from .qlik_client import CheckResult
 from .scanner import _build_payload, _get_authorized_contacts, configure_logging
-from utils.database import Panel, PanelNotificationRule, create_all, get_session, init_engine
+from utils.database import Panel, PanelNotificationRule, PanelObject, create_all, get_session, init_engine
 from utils.repo import Repo
+from utils.system_status import finish_run, start_run
 
 logger = logging.getLogger("scheduler")
 
@@ -44,9 +45,18 @@ def _is_rule_due(rule: PanelNotificationRule, now: datetime) -> bool:
     return now - rule.last_sent_at >= delta
 
 
-def _build_scheduled_result(panel: Panel, repo: Repo, sha256: str) -> CheckResult:
+def _build_scheduled_result(panel: Panel, repo: Repo, sha256: str, object_id: str | None = None) -> CheckResult:
     """Cria um CheckResult artificial para reusar o payload do webhook."""
     current_snapshot = repo.get_panel_snapshot(panel.id) or {}
+    if object_id and isinstance(current_snapshot.get("manifest"), list):
+        current_snapshot = {
+            **current_snapshot,
+            "manifest": [
+                item
+                for item in current_snapshot.get("manifest", [])
+                if isinstance(item, dict) and str(item.get("id") or item.get("filename") or "") == object_id
+            ],
+        }
     empty_diff: dict[str, list[dict]] = {"added": [], "removed": [], "changed": []}
     return CheckResult(
         panel_id=panel.id,
@@ -103,6 +113,8 @@ def _send_scheduled_notification(
     now: datetime,
     *,
     schedule_meta: dict[str, str],
+    notification_channel: str | None = None,
+    rule_object_id: str | None = None,
 ) -> None:
     context = {"panel_id": panel.id, "panel_name": panel.name, "file_name": panel.file_name}
 
@@ -121,8 +133,13 @@ def _send_scheduled_notification(
         return
 
     sha256 = repo.get_panel_hash(panel.id) or "scheduled"
-    result = _build_scheduled_result(panel, repo, sha256)
-    payload = _build_payload(result, authorized_contacts)
+    result = _build_scheduled_result(panel, repo, sha256, object_id=rule_object_id)
+    payload = _build_payload(
+        result,
+        authorized_contacts,
+        notification_channel=notification_channel,
+        rule_object_id=rule_object_id,
+    )
 
     service.send_scheduled(
         {"id": panel.id, "name": panel.name, "file_name": panel.file_name, "hash": sha256},
@@ -148,12 +165,16 @@ def run_scheduled_notifications(
     session = session_factory()
     repo = Repo(session)
     service = notification_service or WebhookNotificationService(settings)
+    run_id = start_run("scheduler")
+    run_status = "success"
+    run_error = None
     try:
         # 1) Agendamentos cron (schedule_cron no Panel) - prioridade
         cron_panels = (
             session.query(Panel)
             .filter(Panel.schedule_cron.isnot(None))
             .filter(Panel.schedule_cron != "")
+            .filter(Panel.is_active.is_(True))
             .all()
         )
         cron_handled_panels = set()
@@ -179,6 +200,20 @@ def run_scheduled_notifications(
             if panel.id in cron_handled_panels:
                 continue  # evita disparo duplo quando cron está configurado
             context = {"panel_id": panel.id, "panel_name": panel.name, "file_name": panel.file_name}
+            rule_object_id = str(getattr(rule, "object_id", "") or "").strip() or None
+            if rule_object_id:
+                panel_object = (
+                    session.query(PanelObject)
+                    .filter(PanelObject.panel_id == panel.id)
+                    .filter(PanelObject.object_id == rule_object_id)
+                    .one_or_none()
+                )
+                if not panel_object or not panel_object.is_active:
+                    logger.info(
+                        "Regra agendada ignorada porque o objeto esta ausente ou inativo",
+                        extra={**context, "object_id": rule_object_id},
+                    )
+                    continue
             if not _is_rule_due(rule, now):
                 continue
 
@@ -202,8 +237,13 @@ def run_scheduled_notifications(
                 continue
 
             sha256 = repo.get_panel_hash(panel.id) or "scheduled"
-            result = _build_scheduled_result(panel, repo, sha256)
-            payload = _build_payload(result, authorized_contacts)
+            result = _build_scheduled_result(panel, repo, sha256, object_id=rule_object_id)
+            payload = _build_payload(
+                result,
+                authorized_contacts,
+                notification_channel=getattr(rule, "channel", None),
+                rule_object_id=rule_object_id,
+            )
 
             service.send_scheduled(
                 {"id": panel.id, "name": panel.name, "file_name": panel.file_name, "hash": sha256},
@@ -216,9 +256,12 @@ def run_scheduled_notifications(
             session.commit()
     except Exception as exc:
         session.rollback()
+        run_status = "error"
+        run_error = str(exc)
         logger.error("Erro ao processar notificacoes agendadas: %s", exc, exc_info=True)
     finally:
         session.close()
+        finish_run(run_id, run_status, run_error)
 
 
 def main() -> None:

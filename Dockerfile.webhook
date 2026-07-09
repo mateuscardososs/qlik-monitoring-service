@@ -11,6 +11,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
  && apt-get update && apt-get install -y wget && rm -rf /var/lib/apt/lists/*
 COPY src /app/src
+COPY alembic /app/alembic
+COPY alembic.ini /app/alembic.ini
 RUN useradd -m appuser && mkdir -p /data && chown -R appuser:appuser /data
 USER appuser
 EXPOSE 8000
