@@ -2,6 +2,10 @@ const state = {
   view: "dashboard",
   panels: [],
   contacts: [],
+  objectPanelId: null,
+  permissionPanelId: null,
+  rulePanelId: null,
+  contactPermissionSummary: {},
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -76,6 +80,45 @@ function jsonOrNull(value) {
   return JSON.parse(value);
 }
 
+function jsonForTextarea(value) {
+  if (!value) return "";
+  return escapeHtml(JSON.stringify(value, null, 2));
+}
+
+function permissionLabel(value) {
+  return {
+    admin: "Administrador",
+    nivel1: "Gestor",
+    nivel2: "Observador",
+    nivel3: "Tecnico",
+  }[value] || value || "-";
+}
+
+function summaryLabel(value) {
+  return { full: "Completo", short: "Resumido" }[value] || value || "-";
+}
+
+function yesNo(value) {
+  return value ? "Sim" : "Nao";
+}
+
+function permissionWeight(value) {
+  return { nivel3: 1, nivel2: 2, nivel1: 3, admin: 4 }[value] || 0;
+}
+
+function bestPermissionLabel(rows) {
+  const active = rows.filter((item) => item.is_active);
+  if (!active.length) return "Sem painel";
+  const best = active.reduce((winner, item) => (permissionWeight(item.permission_level) > permissionWeight(winner.permission_level) ? item : winner), active[0]);
+  return `${active.length} painel${active.length === 1 ? "" : "eis"} - maior nivel ${permissionLabel(best.permission_level)}`;
+}
+
+function setView(view, options = {}) {
+  Object.assign(state, options);
+  state.view = view;
+  return render();
+}
+
 function panelOptions(selected) {
   return state.panels
     .map((panel) => `<option value="${panel.id}" ${String(panel.id) === String(selected || "") ? "selected" : ""}>${escapeHtml(panel.name)}</option>`)
@@ -94,6 +137,21 @@ function contactOptions(selected) {
 async function loadLookups() {
   state.panels = await api("/admin/api/panels");
   state.contacts = await api("/admin/api/contacts");
+}
+
+async function loadContactPermissionSummary() {
+  const summary = {};
+  state.contacts.forEach((contact) => {
+    summary[contact.id] = [];
+  });
+  const permissionGroups = await Promise.all(
+    state.panels.map((panel) => api(`/admin/api/panels/${panel.id}/permissions`).catch(() => []))
+  );
+  permissionGroups.flat().forEach((permission) => {
+    if (!summary[permission.contact_id]) summary[permission.contact_id] = [];
+    summary[permission.contact_id].push(permission);
+  });
+  return summary;
 }
 
 async function render() {
@@ -117,9 +175,41 @@ async function render() {
       await loadLookups();
     }
     await views[state.view]();
+    improveCurrentLabels();
   } catch (error) {
     notice(error.message, false);
   }
+}
+
+function improveCurrentLabels() {
+  setLabelPrefix('input[name="file_name"]', "Nome tecnico interno");
+  setLabelPrefix('input[name="qlik_app_id"]', "ID do aplicativo no Qlik");
+  setLabelPrefix('select[name="min_permission_level"]', "Nivel minimo de acesso");
+  setLabelPrefix('select[name="schedule_preset"]', "Frequencia de verificacao/envio");
+  setLabelPrefix('textarea[name="filter_config"]', "Filtros avancados JSON (opcional)");
+}
+
+function setLabelPrefix(selector, text) {
+  const field = document.querySelector(selector);
+  const label = field?.closest("label");
+  if (!label) return;
+  const node = Array.from(label.childNodes).find((item) => item.nodeType === Node.TEXT_NODE);
+  if (node) node.textContent = text;
+  if (selector.includes("qlik_app_id") && !label.querySelector("small")) {
+    label.appendChild(helpText("Copie o ID do app no Qlik."));
+  }
+  if (selector.includes("min_permission_level") && !label.querySelector("small")) {
+    label.appendChild(helpText("Administrador > Gestor > Observador > Tecnico."));
+  }
+  if (selector.includes("filter_config") && !label.querySelector("small")) {
+    label.appendChild(helpText('Opcional. Tokens aceitos em values: "**CURRENT_YEAR**", "**CURRENT_MONTH_SHORT**", "**CURRENT_MONTH_NAME**".'));
+  }
+}
+
+function helpText(text) {
+  const small = document.createElement("small");
+  small.textContent = text;
+  return small;
 }
 
 const views = {
@@ -152,13 +242,13 @@ const views = {
           <label>Cron<select name="schedule_preset"><option value="">Sem cron</option><option value="0 8 * * *">Diário 08h UTC</option><option value="0 12 * * 1">Segunda 12h UTC</option></select></label>
           <label>Ativo<select name="is_active"><option value="true">Sim</option><option value="false">Não</option></select></label>
           <label class="wide">Descrição<textarea name="description"></textarea></label>
-          <label class="wide">Configuração de filtros JSON<textarea name="filter_config" placeholder='{"selections":[],"scenarios":[]}'></textarea></label>
+          <label class="wide">Filtros avancados JSON (opcional)<textarea name="filter_config" placeholder='{"selections":[{"field":"Ano Reportado","values":["**CURRENT_YEAR**"]},{"field":"Mês Reportado","values":["**CURRENT_MONTH_SHORT**"]}],"scenarios":[]}'></textarea><small>Use valores fixos ou tokens: "**CURRENT_YEAR**", "**CURRENT_MONTH_SHORT**", "**CURRENT_MONTH_NAME**".</small></label>
           <button type="submit">Cadastrar painel</button>
         </form>
       </section>
       <section class="panel" style="margin-top:14px">
         <h3>Painéis cadastrados</h3>
-        ${panelsTable(state.panels)}
+        ${enhancedPanelsTable(state.panels)}
       </section>`;
     $("#panel-form").addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -183,7 +273,8 @@ const views = {
 
   async objects() {
     await loadLookups();
-    const panelId = $("#object-panel-select")?.value || state.panels[0]?.id;
+    const panelId = state.objectPanelId || $("#object-panel-select")?.value || state.panels[0]?.id;
+    state.objectPanelId = panelId || null;
     const objects = panelId ? await api(`/admin/api/panels/${panelId}/objects`) : [];
     $("#view").innerHTML = `
       <div class="toolbar">
@@ -205,7 +296,10 @@ const views = {
         ${objectsTable(objects)}
         <div id="discovered"></div>
       </section>`;
-    $("#object-panel-select")?.addEventListener("change", render);
+    $("#object-panel-select")?.addEventListener("change", (event) => {
+      state.objectPanelId = event.currentTarget.value;
+      render();
+    });
     $("#object-form")?.addEventListener("submit", async (event) => {
       event.preventDefault();
       const data = formData(event.currentTarget);
@@ -243,7 +337,8 @@ const views = {
   },
 
   async contacts() {
-    state.contacts = await api("/admin/api/contacts");
+    await loadLookups();
+    state.contactPermissionSummary = await loadContactPermissionSummary();
     $("#view").innerHTML = `
       <section class="panel">
         <h3>Novo contato</h3>
@@ -257,7 +352,7 @@ const views = {
           <button type="submit">Cadastrar contato</button>
         </form>
       </section>
-      <section class="panel" style="margin-top:14px"><h3>Contatos</h3>${contactsTable(state.contacts)}</section>`;
+      <section class="panel" style="margin-top:14px"><h3>Contatos</h3>${enhancedContactsTable(state.contacts)}</section>`;
     $("#contact-form").addEventListener("submit", async (event) => {
       event.preventDefault();
       const data = formData(event.currentTarget);
@@ -272,14 +367,15 @@ const views = {
           preferred_channel: data.preferred_channel,
         }),
       });
-      notice("Contato cadastrado.");
       await render();
+      notice("Contato cadastrado. Use o botao Painéis e horários para escolher o que ele recebe.");
     });
   },
 
   async permissions() {
     await loadLookups();
-    const panelId = $("#permission-panel-select")?.value || state.panels[0]?.id;
+    const panelId = state.permissionPanelId || $("#permission-panel-select")?.value || state.panels[0]?.id;
+    state.permissionPanelId = panelId || null;
     const permissions = panelId ? await api(`/admin/api/panels/${panelId}/permissions`) : [];
     $("#view").innerHTML = `
       <div class="toolbar"><label>Painel<select id="permission-panel-select">${panelOptions(panelId)}</select></label></div>
@@ -293,7 +389,10 @@ const views = {
         </form>
       </section>
       <section class="panel" style="margin-top:14px"><h3>Recebimentos do painel</h3>${permissionsTable(permissions)}</section>`;
-    $("#permission-panel-select")?.addEventListener("change", render);
+    $("#permission-panel-select")?.addEventListener("change", (event) => {
+      state.permissionPanelId = event.currentTarget.value;
+      render();
+    });
     $("#permission-form")?.addEventListener("submit", async (event) => {
       event.preventDefault();
       const data = formData(event.currentTarget);
@@ -317,7 +416,7 @@ const views = {
       <section class="panel">
         <h3>Regra por painel</h3>
         <form id="rule-form" class="form-grid">
-          <label>Painel<select name="panel_id">${panelOptions()}</select></label>
+          <label>Painel<select name="panel_id">${panelOptions(state.rulePanelId)}</select></label>
           <label>Frequência<select name="frequency"><option value="daily">Diária</option><option value="weekly">Semanal</option><option value="monthly">Mensal</option><option value="on_change_only">Somente mudança</option><option value="interval">A cada intervalo</option></select></label>
           <label>Intervalo em segundos<input name="interval_seconds" type="number"></label>
           <label>Object ID opcional<input name="object_id" placeholder="Use quando a regra for para um objeto específico"></label>
@@ -415,6 +514,47 @@ function panelsTable(items) {
   `).join("") || emptyRow(5)}</tbody></table>`;
 }
 
+function enhancedPanelsTable(items) {
+  return `<table><thead><tr><th>Nome</th><th>Qlik App</th><th>Status</th><th>Cron</th><th>Acoes</th></tr></thead><tbody>${items.map((item) => `
+    <tr>
+      <td>${escapeHtml(item.name)}<br><small>${escapeHtml(item.file_name)}</small></td>
+      <td>${escapeHtml(item.qlik_app_id || "-")}</td>
+      <td>${tag(item.is_active ? "Ativo" : "Inativo", item.is_active)}</td>
+      <td>${escapeHtml(item.schedule_cron || "-")}</td>
+      <td class="actions">
+        <button data-edit-panel="${item.id}">Editar</button>
+        <button data-send-panel-email="${item.id}">Enviar e-mail</button>
+        <button class="secondary" data-panel-objects="${item.id}">Objetos</button>
+        <button class="secondary" data-panel-permissions="${item.id}">Recebimentos</button>
+        <button class="secondary" data-panel-rules="${item.id}">Regras</button>
+        <button data-test-panel="${item.id}">Testar Qlik</button>
+        <button class="secondary" data-toggle-panel="${item.id}" data-active="${item.is_active}">${item.is_active ? "Desativar" : "Ativar"}</button>
+      </td>
+    </tr>
+  `).join("") || emptyRow(5)}</tbody></table>`;
+}
+
+function enhancedContactsTable(items) {
+  return `<table><thead><tr><th>Nome</th><th>Contato</th><th>Acesso</th><th>Canal</th><th>Status</th><th>Acoes</th></tr></thead><tbody>${items.map((item) => {
+    const permissions = state.contactPermissionSummary[item.id] || [];
+    return `
+    <tr>
+      <td>${escapeHtml(item.name || "-")}<br><small>${escapeHtml(item.role || "")} ${escapeHtml(item.department || "")}</small></td>
+      <td>${escapeHtml(item.phone_e164 || "-")}<br>${escapeHtml(item.email || "-")}</td>
+      <td>${escapeHtml(bestPermissionLabel(permissions))}</td>
+      <td>${displayChannel(item.preferred_channel)}</td>
+      <td>${tag(item.is_active ? "Ativo" : "Inativo", item.is_active)}</td>
+      <td class="actions">
+        <button data-edit-contact="${item.id}">Editar</button>
+        <button class="secondary" data-contact-panel-settings="${item.id}">Paineis e horarios</button>
+        <button data-test-contact="${item.id}">Teste</button>
+        <button class="secondary" data-toggle-contact="${item.id}" data-active="${item.is_active}">${item.is_active ? "Desativar" : "Ativar"}</button>
+      </td>
+    </tr>
+  `;
+  }).join("") || emptyRow(6)}</tbody></table>`;
+}
+
 function objectsTable(items) {
   return `<table><thead><tr><th>Objeto</th><th>Tipo</th><th>Status</th><th>Última leitura</th><th>Ações</th></tr></thead><tbody>${items.map((item) => `
     <tr><td>${escapeHtml(item.name || item.object_id)}<br><small>${escapeHtml(item.object_id)}</small></td><td>${escapeHtml(item.object_type || "-")}</td><td>${tag(item.is_active ? "Ativo" : "Inativo", item.is_active)}</td><td>${escapeHtml(item.last_read_at || "-")}</td><td class="actions"><button data-test-object="${item.id}">Ler</button><button class="secondary" data-toggle-object="${item.id}" data-active="${item.is_active}">${item.is_active ? "Desativar" : "Ativar"}</button></td></tr>
@@ -476,13 +616,293 @@ function emptyRow(cols) {
   return `<tr><td colspan="${cols}">Nenhum registro encontrado.</td></tr>`;
 }
 
+function openModal(title, body) {
+  closeModal();
+  const modal = document.createElement("div");
+  modal.className = "modal-backdrop";
+  modal.innerHTML = `
+    <div class="modal">
+      <header><h3>${escapeHtml(title)}</h3><button class="secondary" data-close-modal>Fechar</button></header>
+      <div class="modal-body">${body}</div>
+    </div>`;
+  document.body.appendChild(modal);
+}
+
+function closeModal() {
+  document.querySelector(".modal-backdrop")?.remove();
+}
+
+function channelOptions(selected) {
+  return `
+    <option value="both" ${selected === "both" ? "selected" : ""}>WhatsApp e e-mail</option>
+    <option value="whatsapp" ${selected === "whatsapp" ? "selected" : ""}>WhatsApp</option>
+    <option value="email" ${selected === "email" ? "selected" : ""}>E-mail</option>`;
+}
+
+function permissionOptions(selected) {
+  return `
+    <option value="admin" ${selected === "admin" ? "selected" : ""}>Administrador</option>
+    <option value="nivel1" ${selected === "nivel1" ? "selected" : ""}>Gestor</option>
+    <option value="nivel2" ${selected === "nivel2" ? "selected" : ""}>Observador</option>
+    <option value="nivel3" ${selected === "nivel3" ? "selected" : ""}>Tecnico</option>`;
+}
+
+function summaryOptions(selected) {
+  return `
+    <option value="full" ${selected === "full" ? "selected" : ""}>Completo</option>
+    <option value="short" ${selected === "short" ? "selected" : ""}>Resumido</option>`;
+}
+
+function frequencyOptions(selected) {
+  return `
+    <option value="daily" ${selected === "daily" ? "selected" : ""}>Diaria</option>
+    <option value="weekly" ${selected === "weekly" ? "selected" : ""}>Semanal</option>
+    <option value="monthly" ${selected === "monthly" ? "selected" : ""}>Mensal</option>
+    <option value="on_change_only" ${selected === "on_change_only" ? "selected" : ""}>Somente quando mudar</option>
+    <option value="interval" ${selected === "interval" ? "selected" : ""}>A cada intervalo</option>`;
+}
+
+async function openContactEditor(contactId) {
+  return openContactAdmin(contactId, "data");
+}
+
+async function openContactPermissions(contactId) {
+  return openContactAdmin(contactId, "panels");
+}
+
+async function openContactAdmin(contactId, tab = "data") {
+  await loadLookups();
+  const contact = state.contacts.find((item) => String(item.id) === String(contactId));
+  if (!contact) throw new Error("Contato nao encontrado.");
+  const rows = await api(`/admin/api/contacts/${contactId}/panels`);
+  const rules = await api("/admin/api/notification-rules");
+  openModal("Contato", `
+    <div class="modal-tabs">
+      <button class="${tab === "data" ? "active" : ""}" data-contact-modal-tab="data" data-contact-id="${contactId}">Dados do contato</button>
+      <button class="${tab === "panels" ? "active" : ""}" data-contact-modal-tab="panels" data-contact-id="${contactId}">Paineis e acesso</button>
+      <button class="${tab === "rules" ? "active" : ""}" data-contact-modal-tab="rules" data-contact-id="${contactId}">Horarios e regras</button>
+    </div>
+    ${tab === "data" ? contactDataTab(contact) : ""}
+    ${tab === "panels" ? contactPanelsTab(contact, rows) : ""}
+    ${tab === "rules" ? contactRulesTab(contact, rows, rules) : ""}`);
+  bindContactModal(contactId, tab);
+}
+
+function contactDataTab(contact) {
+  return `
+    <form id="edit-contact-form" class="form-grid">
+      <label>Nome<input name="name" value="${escapeHtml(contact.name || "")}"></label>
+      <label>Telefone E.164<input name="phone_e164" value="${escapeHtml(contact.phone_e164 || "")}" placeholder="+5581999990012"></label>
+      <label>E-mail<input name="email" type="email" value="${escapeHtml(contact.email || "")}"></label>
+      <label>Cargo<input name="role" value="${escapeHtml(contact.role || "")}"></label>
+      <label>Setor<input name="department" value="${escapeHtml(contact.department || "")}"></label>
+      <label>Canal preferido<select name="preferred_channel">${channelOptions(contact.preferred_channel)}</select></label>
+      <label>Ativo<select name="is_active"><option value="true" ${contact.is_active ? "selected" : ""}>Sim</option><option value="false" ${!contact.is_active ? "selected" : ""}>Nao</option></select></label>
+      <button type="submit">Salvar contato</button>
+    </form>`;
+}
+
+function contactPanelsTab(contact, rows) {
+  return `
+    <p><strong>${escapeHtml(contact.name || contact.email || contact.phone_e164 || `Contato ${contact.id}`)}</strong><br><small>O nivel e definido por painel. Contatos inativos ou recebimentos inativos nao recebem notificacoes.</small></p>
+    ${contactPermissionsTable(rows, contact)}
+    <h4>Adicionar ou atualizar painel deste contato</h4>
+    <form id="contact-permission-form" class="form-grid">
+      <label>Painel<select name="panel_id">${panelOptions()}</select></label>
+      <label>Nivel de acesso<select name="permission_level">${permissionOptions("nivel3")}</select></label>
+      <label>Tipo de resumo<select name="summary_mode">${summaryOptions("full")}</select></label>
+      <label>Recebimento ativo<select name="is_active"><option value="true">Sim</option><option value="false">Nao</option></select></label>
+      <button type="submit">Salvar painel do contato</button>
+    </form>`;
+}
+
+function contactPanelOptions(rows, selected) {
+  const panelIds = new Set(rows.map((row) => String(row.panel?.id || row.permission?.panel_id || row.panel_id)));
+  const panels = state.panels.filter((panel) => panelIds.has(String(panel.id)));
+  return (panels.length ? panels : state.panels)
+    .map((panel) => `<option value="${panel.id}" ${String(panel.id) === String(selected || "") ? "selected" : ""}>${escapeHtml(panel.name)}</option>`)
+    .join("");
+}
+
+function contactRulesTab(contact, rows, rules) {
+  const firstPanelId = rows[0]?.panel?.id || rows[0]?.permission?.panel_id || rows[0]?.panel_id || state.panels[0]?.id;
+  const selectedRule = rules.find((rule) => String(rule.panel_id) === String(firstPanelId)) || {};
+  return `
+    <p><strong>${escapeHtml(contact.name || contact.email || contact.phone_e164 || `Contato ${contact.id}`)}</strong><br><small>As regras de horario sao do painel e valem para todos os contatos ativos que recebem aquele painel.</small></p>
+    ${contactRulesTable(rows, rules)}
+    <h4>Criar ou atualizar horario/regra de um painel</h4>
+    <form id="contact-rule-form" class="form-grid">
+      <label>Painel<select name="panel_id">${contactPanelOptions(rows, firstPanelId)}</select></label>
+      <label>Frequencia<select name="frequency">${frequencyOptions(selectedRule.frequency || "daily")}</select></label>
+      <label>Intervalo em segundos<input name="interval_seconds" type="number" value="${escapeHtml(selectedRule.interval_seconds || "")}" placeholder="Use apenas na frequencia intervalo"></label>
+      <label>Objeto especifico opcional<input name="object_id" value="${escapeHtml(selectedRule.object_id || "")}" placeholder="Object ID do Qlik"></label>
+      <label>Canal da regra<select name="channel">${channelOptions(selectedRule.channel || "both")}</select><small>Quando definido aqui, tem prioridade sobre o canal preferido do contato.</small></label>
+      <label>Enviar mesmo sem mudanca<select name="send_if_no_change"><option value="false" ${!selectedRule.send_if_no_change ? "selected" : ""}>Nao</option><option value="true" ${selectedRule.send_if_no_change ? "selected" : ""}>Sim</option></select></label>
+      <label>Regra ativa<select name="is_active"><option value="true" ${selectedRule.is_active !== false ? "selected" : ""}>Sim</option><option value="false" ${selectedRule.is_active === false ? "selected" : ""}>Nao</option></select></label>
+      <button type="submit">Salvar horario/regra</button>
+    </form>`;
+}
+
+function bindContactModal(contactId, tab) {
+  document.querySelectorAll("[data-contact-modal-tab]").forEach((button) => {
+    button.addEventListener("click", () => openContactAdmin(button.dataset.contactId, button.dataset.contactModalTab));
+  });
+  $("#edit-contact-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = formData(event.currentTarget);
+    await api(`/admin/api/contacts/${contactId}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        name: data.name || null,
+        phone_e164: data.phone_e164 || null,
+        email: data.email || null,
+        role: data.role || null,
+        department: data.department || null,
+        preferred_channel: data.preferred_channel,
+        is_active: boolValue(data.is_active),
+      }),
+    });
+    closeModal();
+    await render();
+    notice("Contato atualizado.");
+  });
+  $("#contact-permission-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = formData(event.currentTarget);
+    await api(`/admin/api/panels/${data.panel_id}/permissions`, {
+      method: "POST",
+      body: JSON.stringify({
+        contact_id: Number(contactId),
+        permission_level: data.permission_level,
+        summary_mode: data.summary_mode,
+        is_active: boolValue(data.is_active),
+      }),
+    });
+    await openContactAdmin(contactId, "panels");
+    notice("Painel do contato salvo.");
+  });
+  $("#contact-rule-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = formData(event.currentTarget);
+    await api("/admin/api/notification-rules", {
+      method: "POST",
+      body: JSON.stringify({
+        panel_id: Number(data.panel_id),
+        frequency: data.frequency,
+        interval_seconds: numberOrNull(data.interval_seconds),
+        object_id: data.object_id || null,
+        channel: data.channel,
+        send_if_no_change: boolValue(data.send_if_no_change),
+        is_active: boolValue(data.is_active),
+      }),
+    });
+    await openContactAdmin(contactId, "rules");
+    notice("Horario/regra salvo.");
+  });
+  document.querySelectorAll("[data-fill-contact-permission]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const form = $("#contact-permission-form");
+      if (!form) return;
+      form.panel_id.value = button.dataset.panelId || "";
+      form.permission_level.value = button.dataset.permissionLevel || "nivel3";
+      form.summary_mode.value = button.dataset.summaryMode || "full";
+      form.is_active.value = button.dataset.active || "true";
+      form.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  });
+}
+
+function contactPermissionsTable(rows, contact) {
+  return `<table><thead><tr><th>Painel</th><th>Nivel</th><th>Resumo</th><th>Canal</th><th>Status</th><th>Acoes</th></tr></thead><tbody>${rows.map((row) => {
+    const permission = row.permission || {};
+    const panel = row.panel || {};
+    return `<tr><td>${escapeHtml(panel.name || panel.file_name || permission.panel_id)}</td><td>${permissionLabel(permission.permission_level)}</td><td>${summaryLabel(permission.summary_mode)}</td><td>${displayChannel(contact.preferred_channel)}</td><td>${tag(permission.is_active ? "Ativo" : "Inativo", permission.is_active)}</td><td><button class="secondary" data-fill-contact-permission data-panel-id="${permission.panel_id}" data-permission-level="${escapeHtml(permission.permission_level)}" data-summary-mode="${escapeHtml(permission.summary_mode)}" data-active="${permission.is_active}">Editar linha</button></td></tr>`;
+  }).join("") || emptyRow(6)}</tbody></table>`;
+}
+
+function contactRulesTable(rows, rules) {
+  const panelIds = new Set(rows.map((row) => String(row.panel?.id || row.permission?.panel_id || row.panel_id)));
+  const scopedRules = rules.filter((rule) => panelIds.has(String(rule.panel_id)));
+  return `<table><thead><tr><th>Painel</th><th>Frequencia</th><th>Canal</th><th>Objeto</th><th>Status</th></tr></thead><tbody>${scopedRules.map((rule) => {
+    const panel = state.panels.find((item) => String(item.id) === String(rule.panel_id));
+    return `<tr><td>${escapeHtml(panel?.name || rule.panel_id)}</td><td>${escapeHtml(rule.frequency || "-")}<br><small>${rule.interval_seconds ? `${rule.interval_seconds}s` : ""}</small></td><td>${displayChannel(rule.channel)}</td><td>${escapeHtml(rule.object_id || "-")}</td><td>${tag(rule.is_active ? "Ativa" : "Inativa", rule.is_active)}</td></tr>`;
+  }).join("") || emptyRow(5)}</tbody></table>`;
+}
+
+async function openPanelEditor(panelId) {
+  await loadLookups();
+  const panel = state.panels.find((item) => String(item.id) === String(panelId));
+  if (!panel) throw new Error("Painel nao encontrado.");
+  openModal("Editar painel", `
+    <form id="edit-panel-form" class="form-grid">
+      <label>Nome<input name="name" required value="${escapeHtml(panel.name || "")}"></label>
+      <label>Nome tecnico interno<input name="file_name" required value="${escapeHtml(panel.file_name || "")}"></label>
+      <label>ID do aplicativo no Qlik<input name="qlik_app_id" value="${escapeHtml(panel.qlik_app_id || "")}"><small>Copie o ID do app no Qlik.</small></label>
+      <label>Nivel minimo de acesso<select name="min_permission_level">${permissionOptions(panel.min_permission_level || "nivel3")}</select><small>Administrador > Gestor > Observador > Tecnico.</small></label>
+      <label>Frequencia de verificacao/envio<input name="schedule_cron" value="${escapeHtml(panel.schedule_cron || "")}" placeholder="0 8 * * *"></label>
+      <label>Ativo<select name="is_active"><option value="true" ${panel.is_active ? "selected" : ""}>Sim</option><option value="false" ${!panel.is_active ? "selected" : ""}>Nao</option></select></label>
+      <label class="wide">Descricao<textarea name="description">${escapeHtml(panel.description || "")}</textarea></label>
+      <label class="wide">Filtros avancados JSON (opcional)<textarea name="filter_config" placeholder='{"selections":[{"field":"Ano Reportado","values":["**CURRENT_YEAR**"]}],"scenarios":[]}'>${jsonForTextarea(panel.filter_config)}</textarea><small>Opcional. Tokens aceitos em values: "**CURRENT_YEAR**", "**CURRENT_MONTH_SHORT**", "**CURRENT_MONTH_NAME**".</small></label>
+      <button type="submit">Salvar painel</button>
+    </form>`);
+  $("#edit-panel-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = formData(event.currentTarget);
+    await api(`/admin/api/panels/${panelId}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        name: data.name,
+        file_name: data.file_name,
+        qlik_app_id: data.qlik_app_id || null,
+        min_permission_level: data.min_permission_level || null,
+        schedule_cron: data.schedule_cron || null,
+        description: data.description || null,
+        filter_config: jsonOrNull(data.filter_config),
+        is_active: boolValue(data.is_active),
+      }),
+    });
+    closeModal();
+    await render();
+    notice("Painel atualizado.");
+  });
+}
+
 document.addEventListener("click", async (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
   try {
+    if (target.dataset.closeModal !== undefined) {
+      closeModal();
+    }
+    if (target.dataset.editContact) {
+      await openContactEditor(target.dataset.editContact);
+    }
+    if (target.dataset.contactPermissions) {
+      await openContactPermissions(target.dataset.contactPermissions);
+    }
+    if (target.dataset.contactPanelSettings) {
+      await openContactAdmin(target.dataset.contactPanelSettings, "panels");
+    }
+    if (target.dataset.editPanel) {
+      await openPanelEditor(target.dataset.editPanel);
+    }
+    if (target.dataset.panelObjects) {
+      await setView("objects", { objectPanelId: target.dataset.panelObjects });
+    }
+    if (target.dataset.panelPermissions) {
+      await setView("permissions", { permissionPanelId: target.dataset.panelPermissions });
+    }
+    if (target.dataset.panelRules) {
+      await setView("rules", { rulePanelId: target.dataset.panelRules });
+    }
     if (target.dataset.testPanel) {
       const result = await api(`/admin/api/panels/${target.dataset.testPanel}/test-qlik`, { method: "POST" });
       notice(`Qlik OK: ${result.title || result.app_id || "conectado"}`);
+    }
+    if (target.dataset.sendPanelEmail) {
+      if (!confirm("Enviar e-mail deste painel para os contatos autorizados?")) return;
+      const result = await api(`/admin/api/panels/${target.dataset.sendPanelEmail}/send-email`, { method: "POST" });
+      notice(`E-mail enviado para ${result.recipients || 0} destinatario(s), com ${result.objects || 0} objeto(s) capturado(s).`);
     }
     if (target.dataset.testContact) {
       await api(`/admin/api/contacts/${target.dataset.testContact}/test-send`, { method: "POST" });

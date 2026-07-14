@@ -1,7 +1,7 @@
 """Add internal admin interface schema
 
-Revision ID: 0004_admin_interface
-Revises: 0003_merge_existing_heads
+Revision ID: 0004_admin
+Revises: 0003_merge_heads
 Create Date: 2026-07-09 00:05:00.000000
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "0004_admin_interface"
-down_revision = "0003_merge_existing_heads"
+revision = "0004_admin"
+down_revision = "0003_merge_heads"
 branch_labels = None
 depends_on = None
 

@@ -81,6 +81,12 @@ label {
   font-size: 14px;
 }
 
+label small,
+.modal small {
+  color: #667085;
+  font-size: 12px;
+}
+
 input,
 select,
 textarea {
@@ -269,6 +275,60 @@ pre {
   max-height: 420px;
   overflow: auto;
   padding: 14px;
+}
+
+.modal-backdrop {
+  align-items: start;
+  background: rgba(15, 23, 42, 0.45);
+  display: grid;
+  inset: 0;
+  justify-items: center;
+  overflow: auto;
+  padding: 32px 18px;
+  position: fixed;
+  z-index: 20;
+}
+
+.modal {
+  background: #fff;
+  border: 1px solid #dce3ea;
+  border-radius: 8px;
+  box-shadow: 0 20px 45px rgba(24, 33, 47, 0.22);
+  max-width: 980px;
+  padding: 16px;
+  width: min(980px, 100%);
+}
+
+.modal > header {
+  align-items: center;
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.modal-body {
+  display: grid;
+  gap: 14px;
+}
+
+.modal-tabs {
+  border-bottom: 1px solid #dce3ea;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -2px 0 12px;
+  padding-bottom: 12px;
+}
+
+.modal-tabs button {
+  background: transparent;
+  color: #175cd3;
+}
+
+.modal-tabs button.active {
+  background: #175cd3;
+  color: #fff;
 }
 
 @media (max-width: 860px) {

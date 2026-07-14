@@ -5,9 +5,12 @@
 URL do admin: `http://localhost:8000/admin`.
 
 Configuracao minima no `.env`:
-- `DATABASE_URL=sqlite:////data/app.db` para uso no Docker Compose padrao.
+- `POSTGRES_DB`, `POSTGRES_USER` e `POSTGRES_PASSWORD` para o Postgres gerenciado pelo Compose.
+- `COMPOSE_DATABASE_URL=postgresql+pg8000://...@db:5432/...` para os containers.
+- `DATABASE_URL=postgresql+pg8000://...@localhost:5433/...` para testes locais fora do Compose.
 - `ADMIN_USERNAME`, `ADMIN_PASSWORD` e `ADMIN_SECRET_KEY`.
 - `SCANNER_TOKEN` para proteger o webhook `/enviar`.
+- `QVF_HOST_PATH` e `CERT_HOST_PATH` para montar QVFs/certificados no container.
 - Variaveis Qlik, WhatsApp e SMTP conforme o ambiente real.
 - Em HTTPS/producao, use `ENV=prod` ou `ADMIN_COOKIE_SECURE=true`.
 
@@ -17,10 +20,15 @@ docker compose up -d --build
 ```
 
 Servicos do Compose:
+- `db`: Postgres interno, persistido em volume `postgres_data` e exposto no host em `localhost:5433`.
 - `migrator`: executa `alembic upgrade head` antes dos demais servicos.
 - `web`: FastAPI, webhook `/enviar` e interface administrativa.
 - `watcher`: monitora Qlik Engine e envia payloads ao webhook.
 - `scheduler`: processa regras de notificacao e `schedule_cron` dos paineis.
+
+Banco externo:
+- Para usar um Postgres externo em vez do `db` do Compose, defina `COMPOSE_DATABASE_URL` apontando para esse banco.
+- Dentro de containers, nao use `localhost` para banco externo no host; use um host acessivel pela rede do container.
 
 Para rodar migrations manualmente:
 ```bash

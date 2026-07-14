@@ -34,9 +34,11 @@ from api.admin_schemas import (
     PermissionIn,
     PermissionPatch,
 )
-from configs.settings import Settings, get_settings
+from configs.settings import PermissionLevel, Settings, get_settings
 from qlik.engine_client import QlikEngineClient
 from qlik.notification_service import WebhookNotificationService
+from qlik.semantic_diff import compute_semantic_diff
+from qlik.semantic_snapshot import capture_semantic_snapshot
 from utils.database import (
     AdminUser,
     Contact,
@@ -52,6 +54,7 @@ from utils.database import (
     create_all,
     init_engine,
 )
+from utils.repo import Repo
 
 router = APIRouter()
 api = APIRouter(prefix="/admin/api", tags=["admin"], dependencies=[Depends(get_current_admin)])
@@ -141,6 +144,20 @@ def _rule_payload(rule: PanelNotificationRule) -> dict[str, Any]:
             "is_active",
         ],
     )
+
+
+def _semantic_snapshot_has_values(snapshot: Any) -> bool:
+    if not isinstance(snapshot, dict):
+        return False
+    baseline = snapshot.get("baseline")
+    if isinstance(baseline, dict) and any(isinstance(value, dict) and value for value in baseline.values()):
+        return True
+    scenarios = snapshot.get("scenarios")
+    if isinstance(scenarios, dict):
+        for scenario in scenarios.values():
+            if isinstance(scenario, dict) and any(isinstance(value, dict) and value for value in scenario.values()):
+                return True
+    return False
 
 
 def _delivery_payload(delivery: NotificationDelivery) -> dict[str, Any]:
@@ -377,6 +394,108 @@ async def test_panel_qlik(
         ) from exc
     finally:
         client.close()
+
+
+@api.post("/panels/{panel_id}/send-email")
+def send_panel_email(
+    panel_id: int,
+    settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db_session),
+) -> dict[str, Any]:
+    panel = db.get(Panel, panel_id)
+    if panel is None:
+        raise HTTPException(status_code=404, detail="Painel nao encontrado.")
+    if not panel.is_active:
+        raise HTTPException(status_code=400, detail="Painel inativo nao pode ser disparado.")
+
+    repo = Repo(db)
+    min_level = PermissionLevel.from_string(
+        panel.min_permission_level,
+        default=settings.default_min_permission,
+    )
+    authorized_contacts = [
+        contact
+        for contact in repo.get_authorized_contacts(panel.id, min_level)
+        if contact.get("email")
+    ]
+    if not authorized_contacts:
+        raise HTTPException(
+            status_code=400,
+            detail="Nenhum contato ativo com e-mail esta autorizado para este painel.",
+        )
+
+    active_objects = db.execute(
+        select(PanelObject)
+        .where(PanelObject.panel_id == panel.id)
+        .where(PanelObject.is_active.is_(True))
+    ).scalars().all()
+    if active_objects and not panel.qlik_app_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Este painel tem objetos cadastrados, mas nao possui Qlik App ID para leitura.",
+        )
+
+    semantic_snapshot = None
+    semantic_diff = [f"Disparo manual de e-mail do painel {panel.name}."]
+    previous_semantic = repo.get_semantic_snapshot(panel.id)
+    if active_objects and panel.qlik_app_id:
+        try:
+            semantic_snapshot = capture_semantic_snapshot(panel.id, QlikEngineClient(settings))
+        except Exception as exc:
+            logger.exception("Falha ao capturar objetos para disparo manual panel_id=%s", panel.id)
+            raise HTTPException(
+                status_code=502,
+                detail="Nao foi possivel ler os objetos do Qlik para montar o e-mail.",
+            ) from exc
+        if not _semantic_snapshot_has_values(semantic_snapshot):
+            raise HTTPException(
+                status_code=502,
+                detail="Os objetos cadastrados foram lidos, mas nenhum valor foi retornado pelo Qlik.",
+            )
+        semantic_diff = compute_semantic_diff(previous_semantic, semantic_snapshot) or semantic_diff
+        repo.upsert_semantic_snapshot(panel.id, semantic_snapshot)
+        db.commit()
+
+    latest_hash = db.execute(select(PanelHash).where(PanelHash.panel_id == panel.id)).scalar_one_or_none()
+    if semantic_snapshot is None:
+        semantic = db.execute(
+            select(PanelSemanticSnapshot).where(PanelSemanticSnapshot.panel_id == panel.id)
+        ).scalar_one_or_none()
+        semantic_snapshot = semantic.data if semantic else None
+    sha256 = latest_hash.sha256 if latest_hash else "manual-email"
+    payload = {
+        "panel": {
+            "id": panel.id,
+            "name": panel.name,
+            "file_name": panel.file_name,
+            "hash": sha256,
+        },
+        "triggered_at": datetime.now(timezone.utc).isoformat(),
+        "hash": sha256,
+        "sha256": sha256,
+        "previous_snapshot": None,
+        "current_snapshot": {},
+        "diff": {"added": [], "removed": [], "changed": []},
+        "semantic_snapshot": semantic_snapshot,
+        "semantic_diff": semantic_diff,
+        "authorized_contacts": authorized_contacts,
+        "notification_channel": "email",
+        "instrucoes": "Gerar e-mail breve e executivo para disparo manual do painel selecionado.",
+    }
+
+    service = WebhookNotificationService(settings)
+    service.send_scheduled(
+        {"id": panel.id, "name": panel.name, "file_name": panel.file_name, "hash": sha256},
+        {"manual": "email"},
+        payload=payload,
+        context={"panel_id": panel.id, "panel_name": panel.name, "file_name": panel.file_name},
+    )
+    return {
+        "status": "queued",
+        "recipients": len(authorized_contacts),
+        "objects": len(active_objects),
+        "captured": bool(semantic_snapshot),
+    }
 
 
 @api.get("/qlik/apps")

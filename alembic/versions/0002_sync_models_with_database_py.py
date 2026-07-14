@@ -1,6 +1,6 @@
 """Sync models with current SQLAlchemy definitions
 
-Revision ID: 0002_sync_models_with_database_py
+Revision ID: 0002_sync_models
 Revises: b1a2c3d4e5f6
 Create Date: 2025-12-12 00:00:00.000000
 """
@@ -13,7 +13,7 @@ from sqlalchemy import func
 from sqlalchemy.engine.reflection import Inspector
 
 # revision identifiers, used by Alembic.
-revision = "0002_sync_models_with_database_py"
+revision = "0002_sync_models"
 down_revision = "b1a2c3d4e5f6"
 branch_labels = None
 depends_on = None

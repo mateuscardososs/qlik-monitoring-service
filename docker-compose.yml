@@ -1,12 +1,25 @@
-version: "3.9"
-
-x-qvf-volume: &qvf-volume
-  type: bind
-  source: ${QVF_HOST_PATH:-./qvf}
-  target: /app/qvf
-  read_only: true
+x-qvf-volume: &qvf-volume "${QVF_HOST_PATH:-./qvf}:/app/qvf:ro"
+x-cert-volume: &cert-volume "${CERT_HOST_PATH:-./certificados}:/app/certificados:ro"
 
 services:
+  db:
+    image: postgres:16-alpine
+    container_name: qlik-monitor-db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-appwpp}
+      POSTGRES_USER: ${POSTGRES_USER:-appwpp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-appwpp_change_me}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
   migrator:
     build:
       context: .
@@ -15,6 +28,11 @@ services:
     command: ["alembic", "upgrade", "head"]
     env_file:
       - .env
+    environment:
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql+pg8000://appwpp:appwpp_change_me@db:5432/appwpp}
+    depends_on:
+      db:
+        condition: service_healthy
     volumes:
       - sqlite_data:/data
     restart: "no"
@@ -26,6 +44,8 @@ services:
     container_name: qlik-monitor-web
     env_file:
       - .env
+    environment:
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql+pg8000://appwpp:appwpp_change_me@db:5432/appwpp}
     ports:
       - "8000:8000"
     healthcheck:
@@ -39,6 +59,7 @@ services:
     volumes:
       - sqlite_data:/data
       - *qvf-volume
+      - *cert-volume
     restart: unless-stopped
 
   watcher:
@@ -48,7 +69,8 @@ services:
     container_name: qlik-monitor-watcher
     command: ["python", "-m", "qlik.watch"]
     environment:
-      - WEBHOOK_URL=http://web:8000/enviar
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql+pg8000://appwpp:appwpp_change_me@db:5432/appwpp}
+      WEBHOOK_URL: http://web:8000/enviar
     env_file:
       - .env
     depends_on:
@@ -59,6 +81,7 @@ services:
     volumes:
       - sqlite_data:/data
       - *qvf-volume
+      - *cert-volume
     restart: unless-stopped
 
   scheduler:
@@ -68,7 +91,8 @@ services:
     container_name: qlik-monitor-scheduler
     command: ["python", "-m", "qlik.scheduler"]
     environment:
-      - WEBHOOK_URL=http://web:8000/enviar
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql+pg8000://appwpp:appwpp_change_me@db:5432/appwpp}
+      WEBHOOK_URL: http://web:8000/enviar
     env_file:
       - .env
     depends_on:
@@ -79,7 +103,9 @@ services:
     volumes:
       - sqlite_data:/data
       - *qvf-volume
+      - *cert-volume
     restart: unless-stopped
 
 volumes:
   sqlite_data:
+  postgres_data:

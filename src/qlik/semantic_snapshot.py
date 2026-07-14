@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any, Dict, List, Callable, Optional, Tuple
 
 import pandas as pd
@@ -11,6 +12,45 @@ from qlik.panel_metrics_config import get_panel_config
 from utils.database import get_session
 
 logger = logging.getLogger("qlik.semantic_snapshot")
+
+MONTH_SHORT_PT = {
+    1: "Jan",
+    2: "Fev",
+    3: "Mar",
+    4: "Abr",
+    5: "Mai",
+    6: "Jun",
+    7: "Jul",
+    8: "Ago",
+    9: "Set",
+    10: "Out",
+    11: "Nov",
+    12: "Dez",
+}
+
+MONTH_NAME_PT = {
+    1: "Janeiro",
+    2: "Fevereiro",
+    3: "Março",
+    4: "Abril",
+    5: "Maio",
+    6: "Junho",
+    7: "Julho",
+    8: "Agosto",
+    9: "Setembro",
+    10: "Outubro",
+    11: "Novembro",
+    12: "Dezembro",
+}
+
+TOKEN_ALIASES = {
+    "**CURRENT_YEAR**": lambda now: str(now.year),
+    "**CURRENT\\_YEAR**": lambda now: str(now.year),
+    "**CURRENT_MONTH_SHORT**": lambda now: MONTH_SHORT_PT[now.month],
+    "**CURRENT\\_MONTH\\_SHORT**": lambda now: MONTH_SHORT_PT[now.month],
+    "**CURRENT_MONTH_NAME**": lambda now: MONTH_NAME_PT[now.month],
+    "**CURRENT\\_MONTH\\_NAME**": lambda now: MONTH_NAME_PT[now.month],
+}
 
 KPI_TYPES = {"kpi"}
 HYPERCUBE_TYPES = {
@@ -37,6 +77,18 @@ HYPERCUBE_TYPES = {
 def _safe_serialize_df(df: pd.DataFrame, limit: int = 200) -> List[Dict[str, Any]]:
     limited = df.head(limit)
     return limited.to_dict(orient="records")
+
+
+def resolve_dynamic_filter_tokens(value: Any, *, now: datetime | None = None) -> Any:
+    """Resolve tokens dinâmicos em filter_config mantendo JSON fixo compatível."""
+    now = now or datetime.now()
+    if isinstance(value, str):
+        return TOKEN_ALIASES.get(value, lambda _now: value)(now)
+    if isinstance(value, list):
+        return [resolve_dynamic_filter_tokens(item, now=now) for item in value]
+    if isinstance(value, dict):
+        return {key: resolve_dynamic_filter_tokens(item, now=now) for key, item in value.items()}
+    return value
 
 
 def _capture_objects_current_state(
@@ -200,8 +252,8 @@ def capture_semantic_snapshot(
 
     app_id = cfg.get("app_id")
     objects = cfg.get("objects") or []
-    baseline_selections = cfg.get("selections") or []
-    scenarios = cfg.get("scenarios") or []
+    baseline_selections = resolve_dynamic_filter_tokens(cfg.get("selections") or [])
+    scenarios = resolve_dynamic_filter_tokens(cfg.get("scenarios") or [])
 
     if not app_id:
         logger.warning("Painel %s sem qlik_app_id (app_id vazio).", panel_id)
@@ -234,6 +286,7 @@ def capture_semantic_snapshot(
                     engine_client.apply_selections(
                         baseline_selections,
                         clear_first=not clear_before_baseline,
+                        validate_activation=False,
                     )
                 result["baseline"] = _capture_objects_current_state(
                     objects=objects,
@@ -270,7 +323,11 @@ def capture_semantic_snapshot(
                         len(selections),
                     )
                     # limpa e aplica seleções do cenário
-                    engine_client.apply_selections(selections, clear_first=True)
+                    engine_client.apply_selections(
+                        selections,
+                        clear_first=True,
+                        validate_activation=False,
+                    )
                     scenarios_out[sc_name] = _capture_objects_current_state(
                         objects=objects,
                         engine_client=engine_client,

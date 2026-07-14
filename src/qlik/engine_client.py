@@ -982,6 +982,7 @@ class QlikEngineClient:
         *,
         clear_first: bool = False,
         state_name: str = "$",
+        validate_activation: bool = True,
     ) -> None:
         """
         Applies selections in the current app.
@@ -1019,13 +1020,14 @@ class QlikEngineClient:
                     state_name=state_name,
                 )
 
-                current_selections = self.get_current_selections()
-                field_active = self._is_field_active_in_selections(current_selections, field)
-                if not field_active:
-                    raise RuntimeError(
-                        "Selection did not become active in current selections "
-                        f"(field={field}, state={state_name}, current_selections={current_selections})"
-                    )
+                if validate_activation:
+                    current_selections = self.get_current_selections()
+                    field_active = self._is_field_active_in_selections(current_selections, field)
+                    if not field_active:
+                        raise RuntimeError(
+                            "Selection did not become active in current selections "
+                            f"(field={field}, state={state_name}, current_selections={current_selections})"
+                        )
 
                 logger.info(
                     "Selection applied successfully state=%s field=%s values=%s result=%s",

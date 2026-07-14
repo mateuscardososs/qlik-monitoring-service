@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from qlik.semantic_snapshot import capture_semantic_snapshot
+from datetime import datetime
+
+from qlik.semantic_snapshot import capture_semantic_snapshot, resolve_dynamic_filter_tokens
 from utils.database import Panel, PanelObject, get_session
 
 
@@ -23,7 +25,7 @@ class FakeEngineClient:
     def clear_all(self) -> None:
         self.clear_all_calls += 1
 
-    def apply_selections(self, selections, *, clear_first: bool = False) -> None:
+    def apply_selections(self, selections, *, clear_first: bool = False, validate_activation: bool = True) -> None:
         self.applied_selections.append({"clear_first": clear_first, "selections": selections})
         return None
 
@@ -166,3 +168,21 @@ def test_capture_semantic_snapshot_applies_panel_and_scenario_filters(test_env):
             ],
         },
     ]
+
+
+def test_resolve_dynamic_filter_tokens_keeps_fixed_values_and_replaces_date_tokens():
+    value = {
+        "selections": [
+            {"field": "Ano Reportado", "values": ["**CURRENT_YEAR**", "fixo"]},
+            {"field": "Mês Reportado", "values": ["**CURRENT_MONTH_SHORT**", "**CURRENT_MONTH_NAME**"]},
+        ],
+        "scenarios": [
+            {"name": "Atual", "selections": [{"field": "Ano", "values": ["**CURRENT\\_YEAR**"]}]}
+        ],
+    }
+
+    resolved = resolve_dynamic_filter_tokens(value, now=datetime(2026, 7, 14))
+
+    assert resolved["selections"][0]["values"] == ["2026", "fixo"]
+    assert resolved["selections"][1]["values"] == ["Jul", "Julho"]
+    assert resolved["scenarios"][0]["selections"][0]["values"] == ["2026"]
