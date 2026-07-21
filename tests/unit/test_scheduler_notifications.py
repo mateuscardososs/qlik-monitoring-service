@@ -7,7 +7,7 @@ import pytest
 
 from src.configs.settings import PermissionLevel, load_settings
 from src.qlik.qlik_client import CheckResult
-from src.qlik.scheduler import _is_rule_due, run_scheduled_notifications
+from src.qlik.scheduler import _is_cron_due, _is_rule_due, run_scheduled_notifications
 from src.qlik.scanner import _process_result
 from src.qlik.notification_service import NotificationService
 from src.utils.database import (
@@ -109,6 +109,35 @@ def test_is_rule_due_respects_interval_seconds():
     rule.last_sent_at = now - timedelta(seconds=150)
     assert _is_rule_due(rule, now) is True
 
+
+def test_cron_due_only_inside_current_poll_window():
+    panel = Panel(name="PMO", file_name="PMO.qvf", schedule_cron="0 8 * * *")
+
+    assert _is_cron_due(
+        panel,
+        datetime(2026, 7, 21, 8, 0, 9, tzinfo=timezone.utc),
+        poll_interval_seconds=10,
+    ) is True
+    assert _is_cron_due(
+        panel,
+        datetime(2026, 7, 21, 17, 15, tzinfo=timezone.utc),
+        poll_interval_seconds=10,
+    ) is False
+
+
+def test_cron_due_does_not_repeat_after_current_slot_was_sent():
+    panel = Panel(
+        name="PMO",
+        file_name="PMO.qvf",
+        schedule_cron="0 8 * * *",
+        last_scheduled_notification_at=datetime(2026, 7, 21, 8, 0, 5, tzinfo=timezone.utc),
+    )
+
+    assert _is_cron_due(
+        panel,
+        datetime(2026, 7, 21, 8, 0, 9, tzinfo=timezone.utc),
+        poll_interval_seconds=10,
+    ) is False
 
 def test_scheduled_daily_triggers_webhook(test_env):
     settings = load_settings()

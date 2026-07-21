@@ -5,6 +5,7 @@ from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import find_dotenv, load_dotenv
 from pydantic import AnyUrl, Field, field_validator, model_validator
@@ -135,6 +136,7 @@ class Settings(BaseSettings):
 
     # Ambiente e Logging
     tz: str = Field(default="America/Recife", alias="TZ")
+    app_timezone: Optional[str] = Field(default=None, alias="APP_TIMEZONE")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     log_format: str = Field(default="json", alias="LOG_FORMAT")
 
@@ -270,6 +272,17 @@ class Settings(BaseSettings):
         if not (self.email_from_address or "").strip():
             self.email_from_address = username or None
 
+        return self
+
+    @model_validator(mode="after")
+    def _resolve_app_timezone(self) -> "Settings":
+        timezone_name = (self.app_timezone or self.tz or "America/Recife").strip()
+        try:
+            ZoneInfo(timezone_name)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError("APP_TIMEZONE/TZ must contain a valid IANA timezone name.") from exc
+        self.app_timezone = timezone_name
+        self.tz = timezone_name
         return self
 
 

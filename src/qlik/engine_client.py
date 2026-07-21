@@ -497,6 +497,22 @@ class QlikEngineClient:
             elif "$text" in normalized_tags or "$ascii" in normalized_tags:
                 item["type"] = "text"
 
+            technical_name = item["name"]
+            display_name = technical_name
+            for table_name in sorted(item["tables"], key=len, reverse=True):
+                prefix = f"{table_name} "
+                if display_name.casefold().startswith(prefix.casefold()):
+                    display_name = display_name[len(prefix) :]
+                    break
+            namespace, separator, candidate = display_name.partition(" ")
+            if separator and namespace[:1].isupper() and re.search(r"(?<=[a-zà-ÿ])(?=[A-ZÀ-Ý])", candidate):
+                display_name = candidate
+            display_name = re.sub(r"[_-]+", " ", display_name)
+            display_name = re.sub(r"(?<=[a-zà-ÿ0-9])(?=[A-ZÀ-Ý])", " ", display_name)
+            display_name = re.sub(r"\s+", " ", display_name).strip() or technical_name
+            item["technical_name"] = technical_name
+            item["display_name"] = display_name[0].upper() + display_name[1:] if display_name else technical_name
+
         return sorted(fields_by_name.values(), key=lambda item: item["name"].casefold())
 
     def get_field_values(

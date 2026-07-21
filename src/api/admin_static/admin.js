@@ -6,7 +6,11 @@ const state = {
   permissionPanelId: null,
   rulePanelId: null,
   contactPermissionSummary: {},
+  runtimeConfig: null,
 };
+
+let lastFocusedElement = null;
+let generatedFieldId = 0;
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -42,7 +46,10 @@ async function api(path, options = {}) {
   const text = await response.text();
   const data = text ? JSON.parse(text) : null;
   if (!response.ok) {
-    throw new Error(formatApiError(data?.detail));
+    const error = new Error(formatApiError(data?.detail));
+    error.status = response.status;
+    error.detail = data?.detail;
+    throw error;
   }
   return data;
 }
@@ -60,12 +67,16 @@ function formatApiError(detail) {
 function showLogin() {
   $("#login").classList.remove("hidden");
   $("#app").classList.add("hidden");
+  enhanceAccessibility($("#login"));
+  document.title = "Acesso administrativo | Qlik Monitor | TRF5";
+  window.setTimeout(() => $("#login-username")?.focus(), 0);
 }
 
 function showApp(user) {
   $("#login").classList.add("hidden");
   $("#app").classList.remove("hidden");
   $("#admin-user").textContent = user?.username || "";
+  $(".user-avatar").textContent = String(user?.username || "A").trim().charAt(0).toUpperCase() || "A";
 }
 
 function formData(form) {
@@ -146,6 +157,44 @@ async function loadLookups() {
   state.contacts = await api("/admin/api/contacts");
 }
 
+async function loadRuntimeConfig() {
+  if (!state.runtimeConfig) state.runtimeConfig = await api("/admin/api/system/status");
+  return state.runtimeConfig;
+}
+
+function cronLocalEstimate(expression, timezone) {
+  const parts = String(expression || "").trim().split(/\s+/);
+  if (parts.length !== 5 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) return "";
+  const minute = Number(parts[0]);
+  const hour = Number(parts[1]);
+  if (minute > 59 || hour > 23) return "";
+  try {
+    const now = new Date();
+    const utcExample = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hour, minute));
+    return new Intl.DateTimeFormat("pt-BR", {
+      timeZone: timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(utcExample);
+  } catch (_error) {
+    return "";
+  }
+}
+
+function cronHelp(expression, runtime = state.runtimeConfig) {
+  const timezone = runtime?.app_timezone || "America/Recife";
+  const estimate = cronLocalEstimate(expression, timezone);
+  return `Horário salvo e executado em UTC. Fuso local configurado: ${timezone}.${estimate ? ` Horário local estimado hoje: ${estimate} ${timezone}.` : ""}`;
+}
+
+function cronTableDisplay(expression) {
+  if (!expression) return "-";
+  const timezone = state.runtimeConfig?.app_timezone || "America/Recife";
+  const estimate = cronLocalEstimate(expression, timezone);
+  return `${escapeHtml(expression)} <small>UTC${estimate ? `<br>${escapeHtml(estimate)} ${escapeHtml(timezone)}` : ""}</small>`;
+}
+
 async function loadContactPermissionSummary() {
   const summary = {};
   state.contacts.forEach((contact) => {
@@ -164,10 +213,13 @@ async function loadContactPermissionSummary() {
 async function render() {
   notice("");
   document.querySelectorAll(".sidebar nav button").forEach((button) => {
-    button.classList.toggle("active", button.dataset.view === state.view);
+    const isActive = button.dataset.view === state.view;
+    button.classList.toggle("active", isActive);
+    if (isActive) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
   });
   const titles = {
-    dashboard: "Dashboard",
+    dashboard: "Visão geral",
     panels: "Painéis",
     objects: "Objetos monitorados",
     contacts: "Contatos",
@@ -186,20 +238,32 @@ async function render() {
     history: "Audite quem recebeu o quê, quando e por qual processo.",
     status: "Acompanhe serviços e configurações essenciais.",
   };
-  $("#view-title").textContent = titles[state.view] || "Admin";
+  const currentTitle = titles[state.view] || "Administração";
+  $("#view-title").textContent = currentTitle;
+  $("#breadcrumb-current").textContent = currentTitle;
   $("#view-subtitle").textContent = subtitles[state.view] || "";
+  document.title = `${currentTitle} | Qlik Monitor | TRF5`;
   $("#refresh").disabled = true;
+  $("#view").setAttribute("aria-busy", "true");
   try {
     if (state.view !== "dashboard" && state.view !== "status") {
       await loadLookups();
     }
     await views[state.view]();
     improveCurrentLabels();
+    enhanceAccessibility();
     await refreshServiceIndicators();
   } catch (error) {
     notice(error.message, false);
   } finally {
     $("#refresh").disabled = false;
+    $("#view").setAttribute("aria-busy", "false");
+    const updatedAt = new Date();
+    $("#last-updated").dateTime = updatedAt.toISOString();
+    $("#last-updated").textContent = new Intl.DateTimeFormat("pt-BR", {
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(updatedAt);
   }
 }
 
@@ -234,11 +298,11 @@ function runIsFresh(run) {
 }
 
 function improveCurrentLabels() {
-  setLabelPrefix('input[name="file_name"]', "Nome tecnico interno");
+  setLabelPrefix('input[name="file_name"]', "Nome técnico interno");
   setLabelPrefix('input[name="qlik_app_id"]', "ID do aplicativo no Qlik");
-  setLabelPrefix('select[name="min_permission_level"]', "Nivel minimo de acesso");
-  setLabelPrefix('select[name="schedule_preset"]', "Frequencia de verificacao/envio");
-  setLabelPrefix('textarea[name="filter_config"]', "Filtros avancados JSON (opcional)");
+  setLabelPrefix('select[name="min_permission_level"]', "Nível mínimo de acesso");
+  setLabelPrefix('select[name="schedule_preset"]', "Frequência de verificação/envio");
+  setLabelPrefix('textarea[name="filter_config"]', "Filtros avançados JSON (opcional)");
 }
 
 function setLabelPrefix(selector, text) {
@@ -251,11 +315,40 @@ function setLabelPrefix(selector, text) {
     label.appendChild(helpText("Copie o ID do app no Qlik."));
   }
   if (selector.includes("min_permission_level") && !label.querySelector("small")) {
-    label.appendChild(helpText("Administrador > Gestor > Observador > Tecnico."));
+    label.appendChild(helpText("Administrador > Gestor > Observador > Técnico."));
   }
   if (selector.includes("filter_config") && !label.querySelector("small")) {
     label.appendChild(helpText("Opcional. Use tokens dinâmicos para manter mês e ano atualizados automaticamente."));
   }
+}
+
+function enhanceAccessibility(root = document) {
+  root.querySelectorAll("input, select, textarea").forEach((field) => {
+    if (!field.id) field.id = `admin-field-${++generatedFieldId}`;
+    const label = field.closest("label") || root.querySelector(`label[for="${CSS.escape(field.id)}"]`);
+    if (label && !label.htmlFor) label.htmlFor = field.id;
+    if (field.required) {
+      field.setAttribute("aria-required", "true");
+      label?.classList.add("required-field");
+    }
+    const help = label?.querySelector(":scope > small");
+    if (help) {
+      if (!help.id) help.id = `${field.id}-help`;
+      const describedBy = new Set((field.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean));
+      describedBy.add(help.id);
+      field.setAttribute("aria-describedby", Array.from(describedBy).join(" "));
+    }
+  });
+  root.querySelectorAll("table").forEach((table) => {
+    if (!table.getAttribute("aria-label")) {
+      table.setAttribute("aria-label", $("#view-title")?.textContent || "Dados administrativos");
+    }
+    table.querySelectorAll("thead th").forEach((header) => header.setAttribute("scope", "col"));
+  });
+  root.querySelectorAll(".actions").forEach((group) => {
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "Ações disponíveis");
+  });
 }
 
 function helpText(text) {
@@ -296,6 +389,281 @@ function filterTokenToolbar() {
   </div>`;
 }
 
+const DYNAMIC_FILTER_VALUES = [
+  { token: "**CURRENT_YEAR**", label: "Ano atual", help: "Resolvido automaticamente para o ano corrente." },
+  { token: "**CURRENT_MONTH_SHORT**", label: "Mês atual", help: "Usa o padrão abreviado do Qlik, como Jul, Ago ou Set." },
+  { token: "**PREVIOUS_YEAR**", label: "Ano anterior", help: "Resolvido automaticamente para o ano anterior." },
+  { token: "**PREVIOUS_MONTH_SHORT**", label: "Mês anterior", help: "Usa o mês abreviado imediatamente anterior." },
+];
+const DYNAMIC_FILTER_TOKENS = new Set(DYNAMIC_FILTER_VALUES.map((item) => item.token));
+
+function visualFilterBuilderMarkup(panelId, filterConfig) {
+  return `
+    <section class="filter-builder wide" data-filter-builder data-panel-id="${escapeHtml(panelId)}">
+      <div class="filter-builder-heading">
+        <div>
+          <strong>Filtros do relatório</strong>
+          <small>Escolha campos e valores reais do Qlik. O JSON será montado automaticamente.</small>
+        </div>
+        <div class="actions">
+          <button type="button" class="secondary" data-builder-load-fields>Carregar campos</button>
+          <button type="button" data-builder-add-filter>Adicionar filtro</button>
+        </div>
+      </div>
+      <div data-builder-warning></div>
+      <div class="filter-builder-rows" data-builder-rows></div>
+      <div class="filter-builder-actions">
+        <button type="button" data-builder-validate>Validar filtros</button>
+        <button type="button" class="secondary" data-builder-preview>Pré-visualizar relatório</button>
+        <button type="button" class="secondary" data-builder-toggle-json>Mostrar JSON avançado</button>
+      </div>
+      <div class="advanced-filter-json hidden" data-builder-json-panel>
+        <label>JSON avançado
+          <textarea name="filter_config" spellcheck="false" placeholder='{"selections":[],"scenarios":[]}'>${jsonForTextarea(filterConfig || { selections: [], scenarios: [] })}</textarea>
+          <small>O sistema continua salvando este conteúdo em <code>filter_config</code>. Edições manuais precisam ser aplicadas ao modo visual.</small>
+        </label>
+        ${filterTokenToolbar()}
+        <button type="button" class="secondary" data-builder-apply-json>Aplicar JSON ao modo visual</button>
+      </div>
+      <div class="filter-diagnostics-result" data-filter-result>
+        <small>Valide os filtros ou abra a prévia antes de salvar.</small>
+      </div>
+    </section>`;
+}
+
+function parseVisualFilterConfig(filterConfig) {
+  const config = filterConfig || { selections: [], scenarios: [] };
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    return { compatible: false, reason: "A configuração não é um objeto JSON válido para edição visual.", filters: [] };
+  }
+  const allowedRootKeys = new Set(["selections", "scenarios"]);
+  const hasAdvancedRoot = Object.keys(config).some((key) => !allowedRootKeys.has(key));
+  const scenarios = config.scenarios || [];
+  const selections = config.selections || [];
+  const compatibleSelections = Array.isArray(selections) && selections.every((selection) => {
+    if (!selection || typeof selection !== "object" || Array.isArray(selection)) return false;
+    const keys = Object.keys(selection);
+    return keys.every((key) => key === "field" || key === "values")
+      && typeof selection.field === "string"
+      && Array.isArray(selection.values)
+      && selection.values.every((value) => ["string", "number"].includes(typeof value));
+  });
+  if (hasAdvancedRoot || !Array.isArray(scenarios) || scenarios.length || !compatibleSelections) {
+    return {
+      compatible: false,
+      reason: "Este JSON possui configuração avançada que não pode ser editada visualmente.",
+      filters: [],
+    };
+  }
+  return {
+    compatible: true,
+    filters: selections.map((selection) => {
+      const values = [...selection.values];
+      const dynamic = values.length === 1 && DYNAMIC_FILTER_TOKENS.has(String(values[0]));
+      return {
+        field: selection.field,
+        mode: dynamic ? "dynamic" : "fixed",
+        values,
+        results: [],
+        search: "",
+      };
+    }),
+  };
+}
+
+function initializeFilterBuilder(builder, filterConfig) {
+  const parsed = parseVisualFilterConfig(filterConfig);
+  builder._filterBuilderState = {
+    compatible: parsed.compatible,
+    reason: parsed.reason || "",
+    fields: parsed.filters.map((filter) => ({
+      name: filter.field,
+      technical_name: filter.field,
+      display_name: filter.field,
+    })),
+    filters: parsed.filters,
+  };
+  renderVisualFilterBuilder(builder, { syncJson: false });
+}
+
+function builderState(builder) {
+  if (!builder?._filterBuilderState) throw new Error("O construtor de filtros não foi inicializado.");
+  return builder._filterBuilderState;
+}
+
+function builderFieldOptions(state, selected = "") {
+  const fields = [...state.fields];
+  if (selected && !fields.some((field) => (field.technical_name || field.name) === selected)) {
+    fields.unshift({ name: selected, technical_name: selected, display_name: selected });
+  }
+  return `<option value="">Selecione um campo</option>${fields.map((field) => {
+    const technical = field.technical_name || field.name;
+    const display = field.display_name || technical;
+    const suffix = display === technical ? "" : ` — ${technical}`;
+    return `<option value="${escapeHtml(technical)}" ${technical === selected ? "selected" : ""}>${escapeHtml(display + suffix)}</option>`;
+  }).join("")}`;
+}
+
+function dynamicFilterOptions(selected) {
+  return DYNAMIC_FILTER_VALUES.map((item) => `
+    <option value="${item.token}" ${selected === item.token ? "selected" : ""}>${item.label}</option>
+  `).join("");
+}
+
+function renderBuilderSelectedValues(filter, filterIndex) {
+  if (!filter.values.length) return '<p class="helper">Nenhum valor selecionado.</p>';
+  return `<div class="selected-filter-values">${filter.values.map((value, valueIndex) => `
+    <span class="filter-value-chip"><span>${escapeHtml(value)}</span><button type="button" title="Remover valor" aria-label="Remover ${escapeHtml(value)}" data-builder-remove-value data-filter-index="${filterIndex}" data-value-index="${valueIndex}">×</button></span>
+  `).join("")}</div>`;
+}
+
+function renderBuilderSearchResults(filter, filterIndex) {
+  if (!filter.results.length) return "";
+  return `<div class="builder-value-results" aria-label="Valores encontrados">${filter.results.map((item, resultIndex) => {
+    const checked = filter.values.includes(item.text);
+    return `<label><input type="checkbox" data-builder-result-value data-filter-index="${filterIndex}" data-result-index="${resultIndex}" ${checked ? "checked" : ""}><span>${escapeHtml(item.text)}</span></label>`;
+  }).join("")}</div>`;
+}
+
+function renderVisualFilterBuilder(builder, { syncJson = true } = {}) {
+  const state = builderState(builder);
+  const rows = builder.querySelector("[data-builder-rows]");
+  const warning = builder.querySelector("[data-builder-warning]");
+  const addButton = builder.querySelector("[data-builder-add-filter]");
+  addButton.disabled = !state.compatible;
+  warning.innerHTML = state.compatible ? "" : `
+    <div class="notice-warning"><strong>Modo avançado ativo.</strong> ${escapeHtml(state.reason)}
+      <button type="button" class="secondary" data-builder-reset>Substituir por filtros visuais</button>
+    </div>`;
+  if (!state.compatible) {
+    rows.innerHTML = '<div class="builder-empty"><strong>Configuração preservada</strong>Abra o JSON avançado para revisar ou substitua por uma configuração visual.</div>';
+    return;
+  }
+  rows.innerHTML = state.filters.length ? state.filters.map((filter, index) => {
+    const dynamicToken = filter.mode === "dynamic" ? String(filter.values[0] || DYNAMIC_FILTER_VALUES[0].token) : "";
+    const dynamicInfo = DYNAMIC_FILTER_VALUES.find((item) => item.token === dynamicToken) || DYNAMIC_FILTER_VALUES[0];
+    return `
+      <div class="filter-builder-row" data-filter-index="${index}">
+        <div class="filter-row-heading"><strong>Filtro ${index + 1}</strong><button type="button" class="secondary" data-builder-remove-filter data-filter-index="${index}">Remover</button></div>
+        <div class="filter-row-controls">
+          <label>Campo do Qlik<select data-builder-field data-filter-index="${index}">${builderFieldOptions(state, filter.field)}</select><small>O nome técnico exibido após o traço será salvo.</small></label>
+          <label>Tipo de valor<select data-builder-mode data-filter-index="${index}"><option value="fixed" ${filter.mode === "fixed" ? "selected" : ""}>Valor fixo</option><option value="dynamic" ${filter.mode === "dynamic" ? "selected" : ""}>Valor dinâmico</option></select></label>
+        </div>
+        ${filter.mode === "dynamic" ? `
+          <div class="dynamic-filter-control">
+            <label>Período automático<select data-builder-dynamic data-filter-index="${index}">${dynamicFilterOptions(dynamicToken)}</select><small>${escapeHtml(dynamicInfo.help)}</small></label>
+            <span class="tag info">Dinâmico</span>
+          </div>` : `
+          <div class="fixed-filter-control">
+            <div class="value-search-row">
+              <label>Buscar valores reais<input data-builder-search-input data-filter-index="${index}" value="${escapeHtml(filter.search || "")}" placeholder="Ex.: Contorno"></label>
+              <button type="button" class="secondary" data-builder-search-values data-filter-index="${index}" ${filter.field ? "" : "disabled"}>Buscar no Qlik</button>
+            </div>
+            ${renderBuilderSelectedValues(filter, index)}
+            ${renderBuilderSearchResults(filter, index)}
+          </div>`}
+      </div>`;
+  }).join("") : `
+    <div class="builder-empty"><strong>Nenhum filtro configurado</strong>Clique em “Adicionar filtro” e carregue os campos do aplicativo Qlik.</div>`;
+  if (syncJson) syncBuilderJson(builder);
+}
+
+function syncBuilderJson(builder) {
+  const state = builderState(builder);
+  if (!state.compatible) return;
+  const textarea = builder.querySelector('textarea[name="filter_config"]');
+  const config = {
+    selections: state.filters
+      .filter((filter) => filter.field && filter.values.length)
+      .map((filter) => ({ field: filter.field, values: [...filter.values] })),
+    scenarios: [],
+  };
+  textarea.value = JSON.stringify(config, null, 2);
+}
+
+async function loadBuilderFields(builder) {
+  const panelId = builder.dataset.panelId;
+  const resultArea = builder.querySelector("[data-filter-result]");
+  resultArea.innerHTML = "<small>Consultando os campos disponíveis no Qlik...</small>";
+  const result = await api(`/admin/api/panels/${panelId}/fields`);
+  const state = builderState(builder);
+  state.fields = result.fields || [];
+  renderVisualFilterBuilder(builder);
+  resultArea.innerHTML = `<div class="notice-ok"><strong>${state.fields.length} campo(s) carregado(s).</strong> Escolha o nome amigável; o campo técnico será salvo automaticamente.</div>`;
+}
+
+async function searchBuilderFieldValues(builder, filterIndex) {
+  const state = builderState(builder);
+  const filter = state.filters[filterIndex];
+  if (!filter?.field) throw new Error("Escolha um campo antes de buscar valores.");
+  const input = builder.querySelector(`[data-builder-search-input][data-filter-index="${filterIndex}"]`);
+  filter.search = input?.value || "";
+  const resultArea = builder.querySelector("[data-filter-result]");
+  resultArea.innerHTML = `<small>Buscando valores reais em ${escapeHtml(filter.field)}...</small>`;
+  const params = new URLSearchParams({ limit: "200", search: filter.search });
+  const result = await api(`/admin/api/panels/${builder.dataset.panelId}/fields/${encodeURIComponent(filter.field)}/values?${params}`);
+  filter.results = result.values || [];
+  renderVisualFilterBuilder(builder);
+  resultArea.innerHTML = filter.results.length
+    ? `<div class="notice-info"><strong>${filter.results.length} valor(es) encontrado(s).</strong> Marque um ou mais valores para incluir no filtro.</div>`
+    : '<div class="notice-warning"><strong>Nenhum valor encontrado.</strong> Tente uma parte menor do texto.</div>';
+}
+
+function builderFilterConfig(builder) {
+  syncBuilderJson(builder);
+  try {
+    return jsonOrNull(builder.querySelector('textarea[name="filter_config"]')?.value) || { selections: [], scenarios: [] };
+  } catch (_error) {
+    throw new Error("O JSON dos filtros está inválido. Revise vírgulas, chaves e aspas.");
+  }
+}
+
+async function validateVisualFilters(builder) {
+  const resultArea = builder.querySelector("[data-filter-result]");
+  resultArea.innerHTML = "<small>Validando campos, valores e objetos no Qlik...</small>";
+  const result = await api(`/admin/api/panels/${builder.dataset.panelId}/filters/test`, {
+    method: "POST",
+    body: JSON.stringify(builderFilterConfig(builder)),
+  });
+  renderFilterTestResult(builder, result);
+  return result;
+}
+
+function previewCell(value) {
+  if (value === null || value === undefined) return "-";
+  if (typeof value !== "object") return String(value);
+  if (value.qText !== undefined && value.qText !== null) return String(value.qText);
+  if (value.qNum !== undefined && value.qNum !== null) return String(value.qNum);
+  return JSON.stringify(value);
+}
+
+function reportPreviewObject(name, item) {
+  if (item.type === "kpi" || item.type === "expression") {
+    return `<tr><td>${escapeHtml(name)}</td><td>${escapeHtml(previewCell(item.value))}</td></tr>`;
+  }
+  const rows = (item.rows || []).slice(0, 3);
+  const value = rows.length
+    ? rows.map((row) => Array.isArray(row) ? row.map(previewCell).join(" | ") : previewCell(row)).join("\n")
+    : "Sem linhas para exibir";
+  return `<tr><td>${escapeHtml(item.title || name)}</td><td class="preview-multiline">${escapeHtml(value)}</td></tr>`;
+}
+
+function renderReportPreview(builder, result) {
+  const panel = state.panels.find((item) => String(item.id) === String(builder.dataset.panelId));
+  const samples = result.sample || {};
+  const rows = Object.values(samples).flatMap((context) => Object.entries(context || {}));
+  const resolved = (result.resolved_filters?.selections || [])
+    .map((selection) => `${selection.field}: ${(selection.values || []).join(", ")}`);
+  builder.querySelector("[data-filter-result]").innerHTML = `
+    <div class="report-preview">
+      <div class="report-preview-heading"><span>Prévia, nenhum envio será realizado</span><h3>${escapeHtml(panel?.name || "Relatório do painel")}</h3><p>Indicadores atualizados conforme os filtros configurados.</p></div>
+      <div class="preview-filter-line"><strong>Filtros aplicados:</strong> ${escapeHtml(resolved.join(" | ") || "Nenhum filtro")}</div>
+      ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Indicador</th><th>Valor / amostra</th></tr></thead><tbody>${rows.map(([name, item]) => reportPreviewObject(name, item)).join("")}</tbody></table></div>` : `
+        <div class="notice-warning"><strong>Prévia sem dados.</strong> ${escapeHtml(result.message || "Os objetos monitorados não retornaram valores.")}</div>`}
+      ${(result.objects_empty || []).length ? `<p class="helper">Objetos sem dados: ${escapeHtml(objectNames(result.objects_empty).join(", "))}</p>` : ""}
+    </div>`;
+}
+
 function diagnosticsPanelId(container) {
   return container.dataset.panelId || container.querySelector("[data-filter-panel]")?.value || "";
 }
@@ -303,12 +671,16 @@ function diagnosticsPanelId(container) {
 function renderFieldsResult(container, fields) {
   const fieldSelect = container.querySelector("[data-filter-field]");
   fieldSelect.innerHTML = fields.length
-    ? fields.map((field) => `<option value="${escapeHtml(field.name)}">${escapeHtml(field.name)}</option>`).join("")
+    ? fields.map((field) => {
+      const technical = field.technical_name || field.name;
+      const display = field.display_name || technical;
+      return `<option value="${escapeHtml(technical)}">${escapeHtml(display === technical ? display : `${display} — ${technical}`)}</option>`;
+    }).join("")
     : '<option value="">Nenhum campo encontrado</option>';
   container.querySelector("[data-filter-result]").innerHTML = `
     <p><strong>${fields.length} campo(s) encontrado(s).</strong></p>
-    <div class="diagnostics-table-wrap"><table><thead><tr><th>Campo</th><th>Valores distintos</th><th>Tipo/tags</th></tr></thead><tbody>
-      ${fields.map((field) => `<tr><td>${escapeHtml(field.name)}</td><td>${escapeHtml(field.distinct_count ?? "Não informado pelo Qlik")}</td><td>${escapeHtml(field.type || (field.tags || []).join(", ") || "-")}</td></tr>`).join("") || emptyRow(3)}
+    <div class="diagnostics-table-wrap"><table><thead><tr><th>Nome amigável</th><th>Campo técnico</th><th>Valores distintos</th><th>Tipo/tags</th></tr></thead><tbody>
+      ${fields.map((field) => `<tr><td>${escapeHtml(field.display_name || field.name)}</td><td><code>${escapeHtml(field.technical_name || field.name)}</code></td><td>${escapeHtml(field.distinct_count ?? "Não informado pelo Qlik")}</td><td>${escapeHtml(field.type || (field.tags || []).join(", ") || "-")}</td></tr>`).join("") || emptyRow(4)}
     </tbody></table></div>`;
 }
 
@@ -398,37 +770,38 @@ const views = {
       </div>
       <div class="dashboard-grid">
         <div class="stack">
-          <section class="panel"><div class="section-heading"><div><h3>Últimos envios</h3><p>Atividade mais recente dos canais configurados.</p></div><button class="secondary" data-open-view="history">Ver histórico</button></div>${deliveriesTable(data.recent_deliveries)}</section>
-          <section class="panel"><div class="section-heading"><div><h3>Próximas regras</h3><p>Regras ativas ordenadas pelo próximo processamento.</p></div></div>${rulesSummaryTable(data.upcoming_rules || [])}</section>
+          <section class="panel"><div class="section-heading"><div><h2>Últimos envios</h2><p>Atividade mais recente dos canais configurados.</p></div><button class="secondary" data-open-view="history">Ver histórico</button></div>${deliveriesTable(data.recent_deliveries)}</section>
+          <section class="panel"><div class="section-heading"><div><h2>Próximas regras</h2><p>Regras ativas ordenadas pelo próximo processamento.</p></div></div>${rulesSummaryTable(data.upcoming_rules || [])}</section>
         </div>
         <div class="stack">
-          <section class="panel"><div class="section-heading"><div><h3>Serviços</h3><p>Últimas verificações registradas.</p></div></div>
+          <section class="panel"><div class="section-heading"><div><h2>Serviços</h2><p>Últimas verificações registradas.</p></div></div>
             <div class="detail-grid">
               ${serviceSummary("Scheduler", scheduler)}
               ${serviceSummary("Watcher", watcher)}
             </div>
           </section>
-          <section class="panel"><div class="section-heading"><div><h3>Alertas recentes</h3><p>Falhas que exigem atenção.</p></div></div>${deliveriesTable(data.recent_errors)}</section>
+          <section class="panel"><div class="section-heading"><div><h2>Alertas recentes</h2><p>Falhas que exigem atenção.</p></div></div>${deliveriesTable(data.recent_errors)}</section>
         </div>
       </div>`;
   },
 
   async panels() {
-    const [panels, control] = await Promise.all([
+    const [panels, control, runtime] = await Promise.all([
       api("/admin/api/panels"),
       api("/admin/api/notification-control"),
+      loadRuntimeConfig(),
     ]);
     state.panels = panels;
     $("#view").innerHTML = `
       <div class="${control.notifications_paused ? "notice-ok" : "notice-warning"}"><strong>${control.notifications_paused ? "Modo configuração ativo." : "Atenção:"}</strong> ${control.notifications_paused ? "Envios automáticos pausados enquanto você configura os painéis." : "Scheduler e watcher podem processar regras ativas. Pause o painel antes de alterar objetos e destinatários."}</div>
       <section class="panel">
-        <h3>Novo painel</h3>
+        <h2>Novo painel</h2>
         <form id="panel-form" class="form-grid">
           <label>Nome<input name="name" required></label>
           <label>Arquivo/Nome técnico<input name="file_name" required placeholder="Painel.qvf"></label>
           <label>Qlik app id<input name="qlik_app_id"></label>
           <label>Nível mínimo<select name="min_permission_level"><option value="nivel3">Técnico</option><option value="nivel2">Observador</option><option value="nivel1">Gestor</option><option value="admin">Administrador</option></select></label>
-          <label>Cron<select name="schedule_preset"><option value="">Sem cron</option><option value="0 8 * * *">Diário 08h UTC</option><option value="0 12 * * 1">Segunda 12h UTC</option></select></label>
+          <label>Cron<select name="schedule_preset"><option value="">Sem cron</option><option value="0 8 * * *">Diário 08h UTC</option><option value="0 12 * * 1">Segunda 12h UTC</option></select><small data-cron-help>${escapeHtml(cronHelp("", runtime))}</small></label>
           <label>Ativo<select name="is_active"><option value="true">Sim</option><option value="false">Não</option></select></label>
           <label>Notificações automáticas<select name="notifications_paused"><option value="true">Pausadas durante configuração</option><option value="false">Ativas</option></select></label>
           <label class="wide">Descrição<textarea name="description"></textarea></label>
@@ -439,9 +812,13 @@ const views = {
         </form>
       </section>
       <section class="panel" style="margin-top:14px">
-        <h3>Painéis cadastrados</h3>
+        <h2>Painéis cadastrados</h2>
         ${enhancedPanelsTable(state.panels)}
       </section>`;
+    const schedulePreset = $("#panel-form [name='schedule_preset']");
+    schedulePreset.addEventListener("change", () => {
+      $("#panel-form [data-cron-help]").textContent = cronHelp(schedulePreset.value, runtime);
+    });
     $("#panel-form").addEventListener("submit", async (event) => {
       event.preventDefault();
       const data = formData(event.currentTarget);
@@ -475,7 +852,7 @@ const views = {
         <button id="discover-objects" ${panelId ? "" : "disabled"}>Buscar no Qlik</button>
       </div>
       <section class="panel">
-        <h3>Novo objeto</h3>
+        <h2>Novo objeto</h2>
         <form id="object-form" class="form-grid">
           <label>Object ID<input name="object_id" required></label>
           <label>Tipo<select name="object_type"><option value="kpi">KPI</option><option value="hypercube">Hypercube/Tabela</option><option value="pivot-table">Pivot</option></select></label>
@@ -485,7 +862,7 @@ const views = {
         </form>
       </section>
       <section class="panel" style="margin-top:14px">
-        <h3>Objetos do painel</h3>
+        <h2>Objetos do painel</h2>
         ${objectsTable(objects)}
         <div id="discovered"></div>
       </section>`;
@@ -510,7 +887,7 @@ const views = {
     });
     $("#discover-objects")?.addEventListener("click", async () => {
       const result = await api(`/admin/api/panels/${$("#object-panel-select").value}/objects/discover`, { method: "POST" });
-      $("#discovered").innerHTML = `<h3>Objetos encontrados no Qlik</h3>${discoveredTable(result.objects || [])}`;
+      $("#discovered").innerHTML = `<h2>Objetos encontrados no Qlik</h2>${discoveredTable(result.objects || [])}`;
       document.querySelectorAll("[data-import-object]").forEach((button) => {
         button.addEventListener("click", async () => {
           const obj = JSON.parse(button.dataset.importObject);
@@ -534,7 +911,7 @@ const views = {
     state.contactPermissionSummary = await loadContactPermissionSummary();
     $("#view").innerHTML = `
       <section class="panel">
-        <h3>Novo contato</h3>
+        <h2>Novo contato</h2>
         <form id="contact-form" class="form-grid">
           <label>Nome<input name="name"></label>
           <label>Telefone E.164<input name="phone_e164" placeholder="+5581999990012"></label>
@@ -545,7 +922,7 @@ const views = {
           <button type="submit">Cadastrar contato</button>
         </form>
       </section>
-      <section class="panel" style="margin-top:14px"><h3>Contatos</h3>${enhancedContactsTable(state.contacts)}</section>`;
+      <section class="panel" style="margin-top:14px"><h2>Contatos</h2>${enhancedContactsTable(state.contacts)}</section>`;
     $("#contact-form").addEventListener("submit", async (event) => {
       event.preventDefault();
       const data = formData(event.currentTarget);
@@ -579,7 +956,7 @@ const views = {
     $("#view").innerHTML = `
       <div class="toolbar"><label>Painel<select id="permission-panel-select">${panelOptions(panelId)}</select></label><label>Contato<select id="permission-contact-filter"><option value="">Todos</option>${contactOptions(contactFilter)}</select></label><label>Status<select id="permission-status-filter"><option value="">Todos</option><option value="true" ${statusFilter === "true" ? "selected" : ""}>Ativos</option><option value="false" ${statusFilter === "false" ? "selected" : ""}>Inativos</option></select></label></div>
       <section class="panel">
-        <h3>Novo recebimento</h3>
+        <h2>Novo recebimento</h2>
         <form id="permission-form" class="form-grid">
           <label>Contato<select name="contact_id">${contactOptions()}</select></label>
           <label>Nível<select name="permission_level"><option value="admin">Administrador</option><option value="nivel1">Gestor</option><option value="nivel2">Observador</option><option value="nivel3">Técnico</option></select></label>
@@ -588,7 +965,7 @@ const views = {
           <button type="submit">Salvar recebimento</button>
         </form>
       </section>
-      <section class="panel" style="margin-top:14px"><h3>Recebimentos do painel</h3>${permissionsTable(visiblePermissions)}</section>`;
+      <section class="panel" style="margin-top:14px"><h2>Recebimentos do painel</h2>${permissionsTable(visiblePermissions)}</section>`;
     $("#permission-panel-select")?.addEventListener("change", (event) => {
       state.permissionPanelId = event.currentTarget.value;
       render();
@@ -614,10 +991,11 @@ const views = {
 
   async rules() {
     await loadLookups();
-    const rules = await api("/admin/api/notification-rules");
+    const [rules, runtime] = await Promise.all([api("/admin/api/notification-rules"), loadRuntimeConfig()]);
     $("#view").innerHTML = `
+      <div class="notice-warning"><strong>Fuso dos agendamentos cron: UTC.</strong> ${escapeHtml(cronHelp("0 8 * * *", runtime))} Configure o cron na edição do painel; as frequências abaixo são calculadas pelo serviço.</div>
       <section class="panel">
-        <h3>Regra por painel</h3>
+        <h2>Regra por painel</h2>
         <form id="rule-form" class="form-grid">
           <label>Painel<select name="panel_id">${panelOptions(state.rulePanelId)}</select></label>
           <label>Frequência<select name="frequency"><option value="daily">Diária</option><option value="weekly">Semanal</option><option value="monthly">Mensal</option><option value="on_change_only">Somente mudança</option><option value="interval">A cada intervalo</option></select></label>
@@ -629,7 +1007,7 @@ const views = {
           <button type="submit">Salvar regra</button>
         </form>
       </section>
-      <section class="panel" style="margin-top:14px"><h3>Regras cadastradas</h3>${rulesTable(rules)}</section>`;
+      <section class="panel" style="margin-top:14px"><h2>Regras cadastradas</h2>${rulesTable(rules)}</section>`;
     $("#rule-form").addEventListener("submit", async (event) => {
       event.preventDefault();
       const data = formData(event.currentTarget);
@@ -705,11 +1083,11 @@ const views = {
         ${statusCard("Envios automáticos", !control.notifications_paused, control.notifications_paused ? "Modo configuração ativo" : "Operação ativa")}
       </div>
       <section class="panel" style="margin-top:14px">
-        <h3>Variáveis obrigatórias</h3>
+        <h2>Variáveis obrigatórias</h2>
         ${envTable(data.required_env)}
       </section>
       <section class="panel" style="margin-top:14px">
-        <h3>Execuções</h3>${runsTable(data.runs)}
+        <h2>Execuções</h2>${runsTable(data.runs)}
       </section>`;
   },
 };
@@ -748,14 +1126,14 @@ function enhancedPanelsTable(items) {
       <td>${escapeHtml(item.qlik_app_id || "-")}</td>
       <td>${tag(item.is_active ? "Ativo" : "Inativo", item.is_active)}</td>
       <td>${tag(item.notifications_paused ? "Pausadas" : "Ativas", !item.notifications_paused)}</td>
-      <td>${escapeHtml(item.schedule_cron || "-")}</td>
+      <td>${cronTableDisplay(item.schedule_cron)}</td>
       <td class="actions">
         <button data-edit-panel="${item.id}">Editar</button>
         <button data-send-panel-email="${item.id}">Enviar e-mail</button>
         <button class="secondary" data-panel-objects="${item.id}">Objetos</button>
         <button class="secondary" data-panel-permissions="${item.id}">Recebimentos</button>
         <button class="secondary" data-panel-rules="${item.id}">Regras</button>
-        <button class="secondary" data-edit-panel="${item.id}">Validar filtros</button>
+        <button class="secondary" data-edit-panel="${item.id}">Configurar filtros</button>
         <button data-test-panel="${item.id}">Testar Qlik</button>
         <button class="secondary" data-toggle-panel-notifications="${item.id}" data-paused="${item.notifications_paused}">${item.notifications_paused ? "Ativar notificações" : "Pausar notificações"}</button>
         <button class="secondary" data-toggle-panel="${item.id}" data-active="${item.is_active}">${item.is_active ? "Desativar" : "Ativar"}</button>
@@ -912,6 +1290,13 @@ function triggerLabel(value) {
   return escapeHtml({ manual: "Manual", test: "Teste", scheduled: "Scheduler", watcher: "Watcher" }[value] || value || "-");
 }
 
+function deliveryReasonLabel(value) {
+  return {
+    manual_forced: "Reenvio manual forçado após confirmação",
+    recent_equivalent_delivery: "Bloqueado por deduplicação dentro da janela anti-spam",
+  }[value] || value || "-";
+}
+
 function deliveryStatusTag(value) {
   const labels = { sent: "Enviado", error: "Erro", pending: "Pendente", skipped: "Ignorado", deduplicated: "Deduplicado", partial: "Parcial" };
   const tone = value === "sent" ? "ok" : value === "error" ? "error" : value === "deduplicated" || value === "pending" ? "warning" : "info";
@@ -944,13 +1329,13 @@ async function openDeliveryDetails(deliveryId) {
       <div class="detail-item"><strong>Origem e canal</strong>${triggerLabel(item.trigger_type)} · ${displayChannel(item.channel)}</div>
       <div class="detail-item"><strong>Regra e referência</strong>${escapeHtml(item.rule_panel_id || "-")} · ${escapeHtml(item.reference_period || "-")}</div>
       <div class="detail-item"><strong>Tentativas</strong>${item.attempts ?? 0}</div>
-      <div class="detail-item"><strong>Motivo/erro</strong>${escapeHtml(item.dedup_reason || item.error || "-")}</div>
+      <div class="detail-item"><strong>Motivo/erro</strong>${escapeHtml(item.dedup_reason ? deliveryReasonLabel(item.dedup_reason) : item.error || "-")}</div>
     </div>
-    <section><h4>Tokens resolvidos</h4>${resolutions.length ? `<ul>${resolutions.map((row) => `<li><code>${escapeHtml(row)}</code></li>`).join("")}</ul>` : '<p class="helper">Nenhum token dinâmico registrado.</p>'}</section>
-    <section><h4>Filtros originais</h4><pre>${escapeHtml(JSON.stringify(item.original_filter_config || {}, null, 2))}</pre></section>
-    <section><h4>Filtros resolvidos e seleções aplicadas</h4><pre>${escapeHtml(JSON.stringify({ filters: item.resolved_filter_config || {}, selections: item.applied_selections || [] }, null, 2))}</pre></section>
-    <section><h4>Mensagem registrada</h4><pre>${escapeHtml(item.message || item.summary || "Sem mensagem armazenada.")}</pre></section>
-    <section><h4>Resposta resumida do provedor</h4><pre>${escapeHtml(JSON.stringify(item.provider_response || {}, null, 2))}</pre></section>`);
+    <section><h3>Tokens resolvidos</h3>${resolutions.length ? `<ul>${resolutions.map((row) => `<li><code>${escapeHtml(row)}</code></li>`).join("")}</ul>` : '<p class="helper">Nenhum token dinâmico registrado.</p>'}</section>
+    <section><h3>Filtros originais</h3><pre>${escapeHtml(JSON.stringify(item.original_filter_config || {}, null, 2))}</pre></section>
+    <section><h3>Filtros resolvidos e seleções aplicadas</h3><pre>${escapeHtml(JSON.stringify({ filters: item.resolved_filter_config || {}, selections: item.applied_selections || [] }, null, 2))}</pre></section>
+    <section><h3>Mensagem registrada</h3><pre>${escapeHtml(item.message || item.summary || "Sem mensagem armazenada.")}</pre></section>
+    <section><h3>Resposta resumida do provedor</h3><pre>${escapeHtml(JSON.stringify(item.provider_response || {}, null, 2))}</pre></section>`);
 }
 
 function runsTable(items) {
@@ -984,19 +1369,27 @@ function emptyRow(cols) {
 }
 
 function openModal(title, body) {
-  closeModal();
+  const activeElement = document.activeElement;
+  closeModal(false);
+  lastFocusedElement = activeElement instanceof HTMLElement ? activeElement : null;
   const modal = document.createElement("div");
   modal.className = "modal-backdrop";
+  const titleId = `modal-title-${Date.now()}`;
   modal.innerHTML = `
-    <div class="modal">
-      <header><h3>${escapeHtml(title)}</h3><button class="secondary" data-close-modal>Fechar</button></header>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="${titleId}">
+      <header><h2 id="${titleId}">${escapeHtml(title)}</h2><button class="secondary" type="button" data-close-modal aria-label="Fechar janela: ${escapeHtml(title)}">Fechar</button></header>
       <div class="modal-body">${body}</div>
     </div>`;
   document.body.appendChild(modal);
+  enhanceAccessibility(modal);
+  const initialFocus = modal.querySelector("input:not([type=hidden]), select, textarea, button");
+  window.setTimeout(() => initialFocus?.focus(), 0);
 }
 
-function closeModal() {
+function closeModal(restoreFocus = true) {
   document.querySelector(".modal-backdrop")?.remove();
+  if (restoreFocus && lastFocusedElement?.isConnected) lastFocusedElement.focus();
+  if (restoreFocus) lastFocusedElement = null;
 }
 
 async function openPanelSendConfirmation(panelId) {
@@ -1023,25 +1416,52 @@ async function openPanelSendConfirmation(panelId) {
         <div class="detail-item"><strong>Canal</strong>E-mail</div>
         <div class="detail-item"><strong>Filtros configurados</strong>${escapeHtml(configuredFilters)}</div>
       </div>
-      <label class="wide">Destinatários<select name="contact_id"><option value="">Todos os ${recipients.length} contatos autorizados</option>${options}</select><small>Para um teste seguro, selecione apenas o seu contato.</small></label>
-      <div class="notice-warning wide" data-send-recipient-count><strong>Confirmação necessária.</strong> Este envio será enviado para ${recipients.length} destinatário(s).</div>
+      <label class="wide">Destinatários<select name="contact_id" required><option value="" selected disabled>Selecione quem receberá</option>${options}<option value="all">Todos os ${recipients.length} contatos autorizados</option></select><small>Para um teste seguro, selecione apenas o seu contato. A opção “Todos” exige uma escolha explícita.</small></label>
+      <div class="notice-warning wide" data-send-recipient-count><strong>Confirmação necessária.</strong> Selecione os destinatários para continuar.</div>
+      <div class="form-error wide" data-manual-send-error></div>
       <div class="form-actions"><button type="button" class="secondary" data-close-modal>Cancelar</button><button type="submit">Confirmar e enviar</button></div>
     </form>`);
 
   const form = $("#manual-panel-send-form");
   form.contact_id.addEventListener("change", () => {
-    const count = form.contact_id.value ? 1 : recipients.length;
+    const count = form.contact_id.value === "all" ? recipients.length : 1;
     form.querySelector("[data-send-recipient-count]").innerHTML = `<strong>Confirmação necessária.</strong> Este envio será enviado para ${count} destinatário(s).`;
+    const submitButton = form.querySelector('button[type="submit"]');
+    delete submitButton.dataset.force;
+    submitButton.textContent = "Confirmar e enviar";
+    form.querySelector("[data-manual-send-error]").textContent = "";
   });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const contactId = form.contact_id.value;
-    const result = await api(`/admin/api/panels/${panelId}/send-email`, {
-      method: "POST",
-      body: JSON.stringify({ confirmed: true, contact_id: contactId ? Number(contactId) : null }),
-    });
-    closeModal();
-    notice(`E-mail enviado para ${result.recipients || 0} destinatário(s), com ${result.objects || 0} objeto(s) capturado(s).`);
+    const errorArea = form.querySelector("[data-manual-send-error]");
+    const submitButton = form.querySelector('button[type="submit"]');
+    if (!contactId) {
+      errorArea.textContent = "Selecione quem receberá o envio.";
+      return;
+    }
+    errorArea.textContent = "";
+    const force = submitButton.dataset.force === "true";
+    submitButton.disabled = true;
+    submitButton.textContent = force ? "Forçando envio..." : "Enviando...";
+    try {
+      const result = await api(`/admin/api/panels/${panelId}/send-email`, {
+        method: "POST",
+        body: JSON.stringify({ confirmed: true, contact_id: contactId === "all" ? null : Number(contactId), force }),
+      });
+      closeModal();
+      notice(`${result.forced ? "Reenvio forçado" : "E-mail enviado"} para ${result.recipients || 0} destinatário(s), com ${result.objects || 0} objeto(s) capturado(s).`);
+    } catch (error) {
+      if (error.status === 409 && error.detail?.code === "duplicate_manual_delivery") {
+        errorArea.innerHTML = `<strong>Possível envio duplicado.</strong> ${escapeHtml(error.detail.message)}<br><small>${escapeHtml(error.detail.duplicate_recipients || 1)} destinatário(s) com envio equivalente.</small>`;
+        submitButton.dataset.force = "true";
+        submitButton.textContent = "Forçar novo envio";
+      } else {
+        errorArea.textContent = error.message;
+        submitButton.textContent = "Confirmar e enviar";
+      }
+      submitButton.disabled = false;
+    }
   });
 }
 
@@ -1119,7 +1539,7 @@ function contactPanelsTab(contact, rows) {
   return `
     <p><strong>${escapeHtml(contact.name || contact.email || contact.phone_e164 || `Contato ${contact.id}`)}</strong><br><small>O nivel e definido por painel. Contatos inativos ou recebimentos inativos nao recebem notificacoes.</small></p>
     ${contactPermissionsTable(rows, contact)}
-    <h4>Adicionar ou atualizar painel deste contato</h4>
+    <h3>Adicionar ou atualizar painel deste contato</h3>
     <form id="contact-permission-form" class="form-grid">
       <label>Painel<select name="panel_id">${panelOptions()}</select></label>
       <label>Nivel de acesso<select name="permission_level">${permissionOptions("nivel3")}</select></label>
@@ -1143,7 +1563,7 @@ function contactRulesTab(contact, rows, rules) {
   return `
     <p><strong>${escapeHtml(contact.name || contact.email || contact.phone_e164 || `Contato ${contact.id}`)}</strong><br><small>As regras de horario sao do painel e valem para todos os contatos ativos que recebem aquele painel.</small></p>
     ${contactRulesTable(rows, rules)}
-    <h4>Criar ou atualizar horario/regra de um painel</h4>
+    <h3>Criar ou atualizar horario/regra de um painel</h3>
     <form id="contact-rule-form" class="form-grid">
       <label>Painel<select name="panel_id">${contactPanelOptions(rows, firstPanelId)}</select></label>
       <label>Frequencia<select name="frequency">${frequencyOptions(selectedRule.frequency || "daily")}</select></label>
@@ -1245,7 +1665,7 @@ function contactRulesTable(rows, rules) {
 }
 
 async function openPanelEditor(panelId) {
-  await loadLookups();
+  await Promise.all([loadLookups(), loadRuntimeConfig()]);
   const panel = state.panels.find((item) => String(item.id) === String(panelId));
   if (!panel) throw new Error("Painel nao encontrado.");
   openModal("Editar painel", `
@@ -1254,15 +1674,22 @@ async function openPanelEditor(panelId) {
       <label>Nome tecnico interno<input name="file_name" required value="${escapeHtml(panel.file_name || "")}"></label>
       <label>ID do aplicativo no Qlik<input name="qlik_app_id" value="${escapeHtml(panel.qlik_app_id || "")}"><small>Copie o ID do app no Qlik.</small></label>
       <label>Nivel minimo de acesso<select name="min_permission_level">${permissionOptions(panel.min_permission_level || "nivel3")}</select><small>Administrador > Gestor > Observador > Tecnico.</small></label>
-      <label>Frequencia de verificacao/envio<input name="schedule_cron" value="${escapeHtml(panel.schedule_cron || "")}" placeholder="0 8 * * *"></label>
+      <label>Frequencia de verificacao/envio<input name="schedule_cron" value="${escapeHtml(panel.schedule_cron || "")}" placeholder="0 8 * * *"><small data-cron-help>${escapeHtml(cronHelp(panel.schedule_cron))}</small></label>
       <label>Ativo<select name="is_active"><option value="true" ${panel.is_active ? "selected" : ""}>Sim</option><option value="false" ${!panel.is_active ? "selected" : ""}>Nao</option></select></label>
       <label>Notificações automáticas<select name="notifications_paused"><option value="true" ${panel.notifications_paused ? "selected" : ""}>Pausadas</option><option value="false" ${!panel.notifications_paused ? "selected" : ""}>Ativas</option></select></label>
       <label class="wide">Descricao<textarea name="description">${escapeHtml(panel.description || "")}</textarea></label>
-      <label class="wide">Filtros avançados JSON (opcional)<textarea name="filter_config" placeholder='{"selections":[{"field":"Ano Reportado","values":["**CURRENT_YEAR**"]}],"scenarios":[]}'>${jsonForTextarea(panel.filter_config)}</textarea><small>Opcional e avançado. Valide campos e valores antes de ativar as notificações.</small></label>
-      ${filterTokenToolbar()}
-      ${filterDiagnosticsMarkup(panelId)}
-      <button type="submit">Salvar painel</button>
+      ${visualFilterBuilderMarkup(panelId, panel.filter_config)}
+      <div class="form-actions"><button type="button" class="secondary" data-close-modal>Cancelar</button><button type="submit">Salvar painel</button></div>
     </form>`);
+  const filterBuilder = $("#edit-panel-form [data-filter-builder]");
+  const scheduleCron = $("#edit-panel-form [name='schedule_cron']");
+  scheduleCron.addEventListener("input", () => {
+    $("#edit-panel-form [data-cron-help]").textContent = cronHelp(scheduleCron.value);
+  });
+  initializeFilterBuilder(filterBuilder, panel.filter_config);
+  loadBuilderFields(filterBuilder).catch((error) => {
+    filterBuilder.querySelector("[data-filter-result]").innerHTML = `<div class="notice-warning"><strong>Não foi possível carregar os campos agora.</strong> ${escapeHtml(error.message)}</div>`;
+  });
   $("#edit-panel-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const data = formData(event.currentTarget);
@@ -1303,6 +1730,74 @@ document.addEventListener("click", async (event) => {
     }
     if (target.dataset.closeModal !== undefined) {
       closeModal();
+    }
+    if (target.dataset.builderLoadFields !== undefined) {
+      await loadBuilderFields(target.closest("[data-filter-builder]"));
+    }
+    if (target.dataset.builderAddFilter !== undefined) {
+      const builder = target.closest("[data-filter-builder]");
+      const state = builderState(builder);
+      state.filters.push({ field: "", mode: "fixed", values: [], results: [], search: "" });
+      renderVisualFilterBuilder(builder);
+    }
+    if (target.dataset.builderRemoveFilter !== undefined) {
+      const builder = target.closest("[data-filter-builder]");
+      builderState(builder).filters.splice(Number(target.dataset.filterIndex), 1);
+      renderVisualFilterBuilder(builder);
+    }
+    if (target.dataset.builderSearchValues !== undefined) {
+      await searchBuilderFieldValues(target.closest("[data-filter-builder]"), Number(target.dataset.filterIndex));
+    }
+    if (target.dataset.builderRemoveValue !== undefined) {
+      const builder = target.closest("[data-filter-builder]");
+      const filter = builderState(builder).filters[Number(target.dataset.filterIndex)];
+      filter.values.splice(Number(target.dataset.valueIndex), 1);
+      renderVisualFilterBuilder(builder);
+    }
+    if (target.dataset.builderValidate !== undefined) {
+      await validateVisualFilters(target.closest("[data-filter-builder]"));
+    }
+    if (target.dataset.builderPreview !== undefined) {
+      const builder = target.closest("[data-filter-builder]");
+      const result = await validateVisualFilters(builder);
+      renderReportPreview(builder, result);
+    }
+    if (target.dataset.builderToggleJson !== undefined) {
+      const builder = target.closest("[data-filter-builder]");
+      const panel = builder.querySelector("[data-builder-json-panel]");
+      const show = panel.classList.contains("hidden");
+      panel.classList.toggle("hidden", !show);
+      target.textContent = show ? "Ocultar JSON avançado" : "Mostrar JSON avançado";
+    }
+    if (target.dataset.builderApplyJson !== undefined) {
+      const builder = target.closest("[data-filter-builder]");
+      let config;
+      try {
+        config = jsonOrNull(builder.querySelector('textarea[name="filter_config"]').value) || { selections: [], scenarios: [] };
+      } catch (_error) {
+        throw new Error("O JSON dos filtros está inválido. Revise vírgulas, chaves e aspas.");
+      }
+      const parsed = parseVisualFilterConfig(config);
+      const state = builderState(builder);
+      state.compatible = parsed.compatible;
+      state.reason = parsed.reason || "";
+      state.filters = parsed.filters;
+      for (const filter of parsed.filters) {
+        if (!state.fields.some((field) => (field.technical_name || field.name) === filter.field)) {
+          state.fields.push({ name: filter.field, technical_name: filter.field, display_name: filter.field });
+        }
+      }
+      renderVisualFilterBuilder(builder, { syncJson: parsed.compatible });
+      notice(parsed.compatible ? "JSON aplicado ao construtor visual." : parsed.reason, parsed.compatible);
+    }
+    if (target.dataset.builderReset !== undefined) {
+      const builder = target.closest("[data-filter-builder]");
+      const state = builderState(builder);
+      state.compatible = true;
+      state.reason = "";
+      state.filters = [];
+      renderVisualFilterBuilder(builder);
+      notice("Configuração visual iniciada. O JSON avançado anterior foi substituído.");
     }
     if (target.dataset.listFilterFields !== undefined) {
       const container = target.closest(".filter-diagnostics");
@@ -1436,7 +1931,7 @@ document.addEventListener("click", async (event) => {
       const container = document.createElement("div");
       container.className = "panel";
       container.style.marginTop = "14px";
-      container.innerHTML = `<h3>Resultado da leitura</h3><pre>${escapeHtml(formatted || "Sem valor retornado.")}</pre>`;
+      container.innerHTML = `<h2>Resultado da leitura</h2><pre>${escapeHtml(formatted || "Sem valor retornado.")}</pre>`;
       $("#view").prepend(container);
     }
     if (target.dataset.togglePanel) {
@@ -1491,6 +1986,65 @@ document.addEventListener("click", async (event) => {
     }
   } catch (error) {
     notice(error.message, false);
+  }
+});
+
+document.addEventListener("change", (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const builder = target.closest("[data-filter-builder]");
+  if (!builder) return;
+  const state = builderState(builder);
+  if (target.dataset.builderField !== undefined) {
+    const filter = state.filters[Number(target.dataset.filterIndex)];
+    filter.field = target.value;
+    filter.values = [];
+    filter.results = [];
+    renderVisualFilterBuilder(builder);
+  }
+  if (target.dataset.builderMode !== undefined) {
+    const filter = state.filters[Number(target.dataset.filterIndex)];
+    filter.mode = target.value;
+    filter.values = target.value === "dynamic" ? [DYNAMIC_FILTER_VALUES[0].token] : [];
+    filter.results = [];
+    renderVisualFilterBuilder(builder);
+  }
+  if (target.dataset.builderDynamic !== undefined) {
+    const filter = state.filters[Number(target.dataset.filterIndex)];
+    filter.values = [target.value];
+    renderVisualFilterBuilder(builder);
+  }
+  if (target.dataset.builderResultValue !== undefined) {
+    const filter = state.filters[Number(target.dataset.filterIndex)];
+    const item = filter.results[Number(target.dataset.resultIndex)];
+    if (!item) return;
+    if (target.checked && !filter.values.includes(item.text)) filter.values.push(item.text);
+    if (!target.checked) filter.values = filter.values.filter((value) => value !== item.text);
+    renderVisualFilterBuilder(builder);
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  const modal = document.querySelector(".modal[role=dialog]");
+  if (!modal) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeModal();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(modal.querySelectorAll(
+    'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+  )).filter((element) => element.offsetParent !== null);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
   }
 });
 

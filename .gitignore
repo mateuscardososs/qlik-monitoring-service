@@ -4,11 +4,14 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .mypy_cache/
+.venv/
+venv/
 .vscode/
 app.db
 *.db
 *.sqlite
 *.qvf
+qvf/
 coverage.xml
 htmlcov/
 .env*
@@ -16,4 +19,8 @@ htmlcov/
 *.pem
 *.key
 *.crt
+*.pfx
+*.p12
 certificados/
+*.log
+logs/

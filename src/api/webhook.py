@@ -5,6 +5,7 @@ import hashlib
 import logging
 import smtplib
 import unicodedata
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -85,11 +86,15 @@ def configure_logging(settings: Settings) -> None:
     handler.setFormatter(formatter)
 
     secrets = [
+        settings.database_url,
         settings.scanner_token,
         settings.gemini_api_key,
         settings.meta_permanent_token,
         settings.meta_phone_number_id,
         settings.smtp_password,
+        settings.admin_password,
+        settings.admin_secret_key,
+        settings.qlik_xrfkey,
     ]
     handler.addFilter(MaskSecretsFilter(secrets))
 
@@ -103,12 +108,6 @@ def configure_logging(settings: Settings) -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
-# ----------------------------- App ------------------------------------- #
-app = FastAPI(title="Webhook Gemini WhatsApp")
-app.include_router(admin_router)
-_ADMIN_STATIC_DIR = Path(__file__).resolve().parent / "admin_static"
-if _ADMIN_STATIC_DIR.exists():
-    app.mount("/admin/static", StaticFiles(directory=str(_ADMIN_STATIC_DIR)), name="admin-static")
 logger = logging.getLogger("webhook")
 
 
@@ -118,25 +117,27 @@ def _has_whatsapp_credentials(settings: Settings) -> bool:
     return phone_id.isdigit() and len(token) > 50
 
 
-@app.on_event("startup")
-async def _startup() -> None:
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
     load_settings.cache_clear()
     settings = load_settings()
     configure_logging(settings)
-    try:
-        bootstrap_admin(settings)
-    except Exception as exc:
-        logger.warning(
-            "Bootstrap admin falhou: %s",
-            exc,
-            extra={"panel_id": "-", "panel_name": "-", "hash_prefix": "-"},
-        )
+    bootstrap_admin(settings)
     if not _has_whatsapp_credentials(settings):
         logger.info(
             "Pulando WhatsApp (sem credenciais validas)",
             extra={"panel_id": "-", "panel_name": "-", "hash_prefix": "-"},
         )
     logger.info("Webhook inicializado", extra={"panel_id": "-", "panel_name": "-", "hash_prefix": "-"})
+    yield
+
+
+# ----------------------------- App ------------------------------------- #
+app = FastAPI(title="Webhook Gemini WhatsApp", lifespan=_lifespan)
+app.include_router(admin_router)
+_ADMIN_STATIC_DIR = Path(__file__).resolve().parent / "admin_static"
+if _ADMIN_STATIC_DIR.exists():
+    app.mount("/admin/static", StaticFiles(directory=str(_ADMIN_STATIC_DIR)), name="admin-static")
 
 
 # ----------------------------- Schemas --------------------------------- #
@@ -180,6 +181,7 @@ class WebhookPayload(BaseModel):
     notification_rule_id: Optional[int] = None
     reference_period: Optional[str] = None
     bypass_dedup: bool = False
+    manual_force: bool = False
     filter_config: Optional[Dict[str, Any]] = None
     resolved_filter_config: Optional[Dict[str, Any]] = None
     applied_selections: List[Dict[str, Any]] = Field(default_factory=list)
@@ -590,15 +592,27 @@ def _claim_automatic_delivery(
             NotificationDelivery.created_at >= cutoff,
             NotificationDelivery.status.in_(["pending", "sent"]),
         )
-        if resolved_filter_config is None:
-            query = query.filter(NotificationDelivery.resolved_filter_config.is_(None))
-        else:
-            query = query.filter(NotificationDelivery.resolved_filter_config == resolved_filter_config)
         if rule_panel_id is None:
             query = query.filter(NotificationDelivery.rule_panel_id.is_(None))
         else:
             query = query.filter(NotificationDelivery.rule_panel_id == rule_panel_id)
-        if query.first() is not None:
+        resolved_signature = json.dumps(
+            resolved_filter_config,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        recent_equivalent = any(
+            json.dumps(
+                item.resolved_filter_config,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            == resolved_signature
+            for item in query.all()
+        )
+        if recent_equivalent:
             dedup_audit = session.query(NotificationDelivery).filter(
                 NotificationDelivery.panel_id == panel_id,
                 NotificationDelivery.contact_id == contact_id,
@@ -607,17 +621,21 @@ def _claim_automatic_delivery(
                 NotificationDelivery.created_at >= cutoff,
                 NotificationDelivery.status == "deduplicated",
             )
-            if resolved_filter_config is None:
-                dedup_audit = dedup_audit.filter(NotificationDelivery.resolved_filter_config.is_(None))
-            else:
-                dedup_audit = dedup_audit.filter(
-                    NotificationDelivery.resolved_filter_config == resolved_filter_config
-                )
             if rule_panel_id is None:
                 dedup_audit = dedup_audit.filter(NotificationDelivery.rule_panel_id.is_(None))
             else:
                 dedup_audit = dedup_audit.filter(NotificationDelivery.rule_panel_id == rule_panel_id)
-            if dedup_audit.first() is None:
+            has_dedup_audit = any(
+                json.dumps(
+                    item.resolved_filter_config,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                == resolved_signature
+                for item in dedup_audit.all()
+            )
+            if not has_dedup_audit:
                 session.add(
                     NotificationDelivery(
                         panel_id=panel_id,
@@ -1674,6 +1692,7 @@ async def enviar(
                     original_filter_config=payload.filter_config,
                     resolved_filter_config=payload.resolved_filter_config,
                     applied_selections=payload.applied_selections,
+                    dedup_reason="manual_forced" if payload.manual_force else None,
                 )
         if results:
             deliveries.append({"contact_info": {"phone": contact.phone_e164, "email": contact.email}, "results": results})

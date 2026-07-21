@@ -26,5 +26,6 @@ tests
 admin
 payload.json
 *.log
+logs
 *.db
 *.sqlite*

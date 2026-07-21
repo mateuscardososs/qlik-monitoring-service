@@ -241,6 +241,7 @@ class DeliveryOut(BaseModel):
 class ConfirmedSendRequest(BaseModel):
     confirmed: bool = False
     contact_id: Optional[int] = None
+    force: bool = False
 
     @model_validator(mode="after")
     def _require_confirmation(self) -> "ConfirmedSendRequest":

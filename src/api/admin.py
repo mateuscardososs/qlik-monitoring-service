@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -73,7 +74,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "admin_static"
 def bootstrap_admin(settings: Settings) -> None:
     validate_admin_configuration(settings)
     init_engine(settings.database_url)
-    if settings.environment.lower() != "prod":
+    if settings.environment.lower() not in {"prod", "production"}:
         create_all()
     seed_admin_user(settings)
 
@@ -231,6 +232,35 @@ def _filter_audit_context(panel: Panel) -> dict[str, Any]:
         "resolved_filter_config": resolved,
         "applied_selections": resolved.get("selections") or [],
     }
+
+
+def _json_signature(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _recent_equivalent_manual_deliveries(
+    db: Session,
+    *,
+    panel_id: int,
+    contact_ids: list[int],
+    resolved_filter_config: dict[str, Any],
+    window_minutes: int,
+) -> list[NotificationDelivery]:
+    if not contact_ids:
+        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=max(window_minutes, 1))
+    candidates = db.execute(
+        select(NotificationDelivery)
+        .where(NotificationDelivery.panel_id == panel_id)
+        .where(NotificationDelivery.contact_id.in_(contact_ids))
+        .where(NotificationDelivery.channel == "email")
+        .where(NotificationDelivery.trigger_type == "manual")
+        .where(NotificationDelivery.status == "sent")
+        .where(NotificationDelivery.created_at >= cutoff)
+        .order_by(desc(NotificationDelivery.created_at))
+    ).scalars().all()
+    expected = _json_signature(resolved_filter_config)
+    return [item for item in candidates if _json_signature(item.resolved_filter_config) == expected]
 
 
 def _delivery_payload(delivery: NotificationDelivery) -> dict[str, Any]:
@@ -441,6 +471,7 @@ async def system_status(settings: Settings = Depends(get_settings), db: Session 
         "SMTP_USERNAME": bool(settings.smtp_username),
         "SMTP_PASSWORD": bool(settings.smtp_password),
         "ADMIN_USERNAME": bool(settings.admin_username),
+        "ADMIN_PASSWORD": bool(settings.admin_password),
         "ADMIN_SECRET_KEY": bool(settings.admin_secret_key),
     }
     latest_runs = db.execute(
@@ -453,6 +484,10 @@ async def system_status(settings: Settings = Depends(get_settings), db: Session 
         "whatsapp_configured": bool(settings.meta_permanent_token and settings.meta_phone_number_id),
         "smtp_configured": bool(settings.smtp_username and settings.smtp_password),
         "gemini_configured": bool(settings.gemini_api_key),
+        "environment": settings.environment,
+        "app_timezone": settings.app_timezone or settings.tz,
+        "cron_timezone": "UTC",
+        "notification_dedup_window_minutes": settings.notification_dedup_window_minutes,
         "required_env": required,
         "runs": [
             _model_dict(item, ["id", "process_name", "started_at", "finished_at", "status", "error", "details"])
@@ -671,6 +706,30 @@ def send_panel_email(
             detail="Nenhum contato ativo com e-mail esta autorizado para este painel ou destinatario.",
         )
 
+    filter_audit = _filter_audit_context(panel)
+    duplicate_deliveries = _recent_equivalent_manual_deliveries(
+        db,
+        panel_id=panel.id,
+        contact_ids=[int(contact["contact_id"]) for contact in authorized_contacts if contact.get("contact_id")],
+        resolved_filter_config=filter_audit["resolved_filter_config"],
+        window_minutes=settings.notification_dedup_window_minutes,
+    )
+    if duplicate_deliveries and not send_request.force:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "duplicate_manual_delivery",
+                "message": (
+                    "Já existe envio manual equivalente para pelo menos um destinatário "
+                    f"nos últimos {settings.notification_dedup_window_minutes} minutos. "
+                    "Cancele ou confirme novamente para forçar um novo envio."
+                ),
+                "window_minutes": settings.notification_dedup_window_minutes,
+                "duplicate_recipients": len({item.contact_id for item in duplicate_deliveries}),
+            },
+        )
+    forced_manual = bool(send_request.force and duplicate_deliveries)
+
     active_objects = db.execute(
         select(PanelObject)
         .where(PanelObject.panel_id == panel.id)
@@ -743,8 +802,9 @@ def send_panel_email(
         "notification_channel": "email",
         "instrucoes": "Gerar e-mail breve e executivo para disparo manual do painel selecionado.",
         "trigger_type": "manual",
-        "bypass_dedup": True,
-        **_filter_audit_context(panel),
+        "bypass_dedup": forced_manual,
+        "manual_force": forced_manual,
+        **filter_audit,
     }
 
     service = WebhookNotificationService(settings)
@@ -761,6 +821,7 @@ def send_panel_email(
         "recipients": len(authorized_contacts),
         "objects": len(active_objects),
         "captured": bool(semantic_snapshot),
+        "forced": forced_manual,
     }
 
 

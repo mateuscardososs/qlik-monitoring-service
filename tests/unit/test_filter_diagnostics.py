@@ -76,6 +76,8 @@ def test_engine_lists_field_metadata_and_searches_real_values(monkeypatch):
         "tags": ["$text"],
         "type": "text",
         "tables": ["Projetos"],
+        "technical_name": "Projeto",
+        "display_name": "Projeto",
     }
     assert [item["text"] for item in values["values"]] == ["[DDI] - Ações de Contorno"]
     assert "GetListObjectData" in calls

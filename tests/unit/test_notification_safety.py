@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from api.admin import create_contact, create_permission, send_panel_email
@@ -230,8 +231,79 @@ def test_manual_send_requires_confirmation_and_can_target_one_contact(test_env, 
     assert result["recipients"] == 1
     assert len(service.scheduled_calls) == 1
     payload = service.scheduled_calls[0]["payload"]
-    assert payload["bypass_dedup"] is True
+    assert payload["bypass_dedup"] is False
+    assert payload["manual_force"] is False
     assert payload["authorized_contacts"][0]["contact_id"] == contact.id
+
+
+def test_manual_duplicate_requires_explicit_force(test_env, monkeypatch):
+    settings = load_settings()
+    session, panel, contact, _rule = _panel_contact_rule(panel_paused=True)
+    session.add(
+        NotificationDelivery(
+            panel_id=panel.id,
+            contact_id=contact.id,
+            channel="email",
+            status="sent",
+            trigger_type="manual",
+            resolved_filter_config={},
+        )
+    )
+    session.commit()
+    service = FakeNotificationService()
+    monkeypatch.setattr("api.admin.WebhookNotificationService", lambda _settings: service)
+
+    with pytest.raises(HTTPException) as exc_info:
+        send_panel_email(
+            panel.id,
+            ConfirmedSendRequest(confirmed=True, contact_id=contact.id),
+            settings=settings,
+            db=session,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "duplicate_manual_delivery"
+    assert service.scheduled_calls == []
+
+    result = send_panel_email(
+        panel.id,
+        ConfirmedSendRequest(confirmed=True, contact_id=contact.id, force=True),
+        settings=settings,
+        db=session,
+    )
+    payload = service.scheduled_calls[0]["payload"]
+    assert result["forced"] is True
+    assert payload["bypass_dedup"] is True
+    assert payload["manual_force"] is True
+
+
+def test_forced_manual_delivery_is_audited(test_env, monkeypatch):
+    settings = load_settings()
+    session, panel, contact, _rule = _panel_contact_rule()
+
+    async def fake_send_email(*_args, **_kwargs):
+        return {"status": "ok", "attempts": 1}
+
+    monkeypatch.setattr("api.webhook.send_email_notification", fake_send_email)
+    payload = WebhookPayload(
+        panel={"id": panel.id, "name": panel.name, "file_name": panel.file_name, "hash": "manual"},
+        triggered_at="2026-07-21T18:00:00Z",
+        hash="manual",
+        sha256="manual",
+        diff={},
+        authorized_contacts=[{"contact_id": contact.id, "email": contact.email, "preferred_channel": "email"}],
+        notification_channel="email",
+        trigger_type="manual",
+        bypass_dedup=True,
+        manual_force=True,
+        resolved_filter_config={"selections": []},
+    )
+
+    asyncio.run(enviar(payload=payload, _=None, settings=settings))
+
+    delivery = session.query(NotificationDelivery).one()
+    assert delivery.status == "sent"
+    assert delivery.dedup_reason == "manual_forced"
 
 
 def test_webhook_provider_error_is_not_reported_as_success(test_env, monkeypatch):

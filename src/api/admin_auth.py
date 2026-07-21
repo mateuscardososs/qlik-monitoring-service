@@ -22,6 +22,25 @@ HASH_ITERATIONS = 210_000
 LOGIN_WINDOW_SECONDS = 60
 LOGIN_MAX_ATTEMPTS = 5
 _LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+_PLACEHOLDER_CREDENTIALS = {
+    "admin",
+    "password",
+    "sua-senha",
+    "um-segredo-grande",
+    "change-me-admin-password",
+    "change-me-admin-secret",
+}
+
+
+def _password_character_classes(value: str) -> int:
+    return sum(
+        (
+            any(character.islower() for character in value),
+            any(character.isupper() for character in value),
+            any(character.isdigit() for character in value),
+            any(not character.isalnum() for character in value),
+        )
+    )
 
 
 def _b64encode(raw: bytes) -> str:
@@ -60,7 +79,35 @@ def _secret(settings: Settings) -> str:
 
 
 def validate_admin_configuration(settings: Settings) -> None:
-    _secret(settings)
+    secret = _secret(settings)
+    if settings.environment.lower() not in {"prod", "production"}:
+        return
+
+    username = settings.admin_username or ""
+    password = settings.admin_password or ""
+    scanner_token = settings.scanner_token or ""
+    if not username:
+        raise RuntimeError("ADMIN_USERNAME must be set in production.")
+    if len(secret) < 32 or len(set(secret)) < 8 or secret.lower() in _PLACEHOLDER_CREDENTIALS:
+        raise RuntimeError(
+            "ADMIN_SECRET_KEY must contain at least 32 varied characters and must not use a placeholder in production."
+        )
+    if (
+        len(password) < 14
+        or password.lower() in _PLACEHOLDER_CREDENTIALS
+        or password.lower().startswith("change-me")
+        or password.lower() == username.lower()
+        or _password_character_classes(password) < 3
+    ):
+        raise RuntimeError(
+            "ADMIN_PASSWORD must contain at least 14 characters from at least three character classes and must not use a placeholder or the admin username in production."
+        )
+    if len(scanner_token) < 24 or len(set(scanner_token)) < 8 or scanner_token.lower().startswith("change-me"):
+        raise RuntimeError(
+            "SCANNER_TOKEN must contain at least 24 varied characters and must not use a placeholder in production."
+        )
+    if settings.admin_cookie_secure is False:
+        raise RuntimeError("ADMIN_COOKIE_SECURE cannot be false in production.")
 
 
 def create_session_token(username: str, settings: Settings) -> str:
@@ -165,6 +212,9 @@ def seed_admin_user(settings: Settings) -> None:
                     password_hash=hash_password(settings.admin_password),
                 )
             )
+            session.commit()
+        elif not verify_password(settings.admin_password, existing.password_hash):
+            existing.password_hash = hash_password(settings.admin_password)
             session.commit()
     finally:
         session.close()

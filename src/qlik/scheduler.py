@@ -61,18 +61,16 @@ def _is_cron_due(panel: Panel, now: datetime, poll_interval_seconds: int) -> boo
     """
     Verifica se o painel deve disparar via schedule_cron.
 
-    Usa croniter a partir do último envio; se nunca enviou, considera a janela
-    de poll para não disparar de imediato fora do horário.
+    Considera apenas a ocorrência dentro da janela atual de polling. Execuções
+    perdidas durante indisponibilidade não são recuperadas automaticamente,
+    evitando rajadas quando o serviço volta ou quando um envio falha.
     """
     if not panel.schedule_cron:
         return False
 
-    last_sent = _normalize_dt(panel.last_scheduled_notification_at)
-    base = last_sent or (now - timedelta(seconds=poll_interval_seconds))
-
     try:
-        iterator = croniter(panel.schedule_cron, base)
-        next_run = iterator.get_next(datetime)
+        iterator = croniter(panel.schedule_cron, now + timedelta(seconds=1))
+        scheduled_at = iterator.get_prev(datetime)
     except Exception:
         logger.warning(
             "Expressao cron invalida para painel; agendamento ignorado",
@@ -80,7 +78,14 @@ def _is_cron_due(panel: Panel, now: datetime, poll_interval_seconds: int) -> boo
         )
         return False
 
-    return now >= next_run
+    if scheduled_at.tzinfo is None:
+        scheduled_at = scheduled_at.replace(tzinfo=now.tzinfo or timezone.utc)
+    window_start = now - timedelta(seconds=max(int(poll_interval_seconds), 1))
+    if scheduled_at < window_start:
+        return False
+
+    last_sent = _normalize_dt(panel.last_scheduled_notification_at)
+    return last_sent is None or last_sent < scheduled_at
 
 
 def _send_scheduled_notification(

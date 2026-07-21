@@ -12,7 +12,16 @@ Configuracao minima no `.env`:
 - `SCANNER_TOKEN` para proteger o webhook `/enviar`.
 - `QVF_HOST_PATH` e `CERT_HOST_PATH` para montar QVFs/certificados no container.
 - Variaveis Qlik, WhatsApp e SMTP conforme o ambiente real.
-- Em HTTPS/producao, use `ENV=prod` ou `ADMIN_COOKIE_SECURE=true`.
+- Em producao, use `ENV=prod`, HTTPS e `ADMIN_COOKIE_SECURE=true`.
+- Defina `APP_TIMEZONE` para exibicao local; expressoes `schedule_cron` continuam em UTC.
+
+Antes de qualquer liberacao interna, substitua todos os valores `change-me`,
+`sua-senha` ou equivalentes. Use uma senha administrativa exclusiva e gere
+`ADMIN_SECRET_KEY` com pelo menos 32 bytes aleatorios, por exemplo:
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+Nao reutilize esse segredo como senha, token do scanner ou credencial de provedor.
 
 Subida completa:
 ```bash
@@ -50,12 +59,15 @@ Filtros dinamicos aceitos:
 - `**CURRENT_YEAR**`, `**CURRENT_MONTH_SHORT**` e `**CURRENT_MONTH_NAME**` para o periodo atual.
 - `**PREVIOUS_YEAR**`, `**PREVIOUS_MONTH_SHORT**` e `**PREVIOUS_MONTH_NAME**` para o fechamento anterior.
 - A tela de paineis permite listar campos, buscar valores reais e validar o JSON sem salvar alteracoes.
+- Em **Editar painel**, use o construtor visual para adicionar campo/valor, clique em **Validar filtros** e depois em **Pre-visualizar relatorio**. A previa consulta o Qlik, mas nao envia notificacao.
 
 Regras e canais:
 - Regra inativa, painel inativo ou objeto inativo nao executa.
 - Se a regra define canal, esse canal prevalece.
 - Se a regra nao define canal, vale o canal preferido do contato.
 - Cron por regra ainda nao esta habilitado; use frequencia/intervalo na regra ou `schedule_cron` no painel.
+- O `schedule_cron` e executado em UTC. O admin mostra uma conversao aproximada para `APP_TIMEZONE` na data atual.
+- Um envio manual equivalente dentro de `NOTIFICATION_DEDUP_WINDOW_MINUTES` exige uma segunda confirmacao para ser forcado; o reenvio fica auditado no Historico.
 
 Diagnostico:
 - `docker compose ps` mostra se `web`, `watcher` e `scheduler` estao em execucao.
@@ -65,10 +77,55 @@ Diagnostico:
 - Em erro de Qlik, use **Listar campos**, busque o valor real e execute **Validar filtros**.
 - Em erro de e-mail/WhatsApp/Gemini, confira **Status**, depois `podman compose logs --tail 200 web`.
 
+Para uma manutencao curta, prefira o **Modo configuracao**: scheduler e watcher
+continuam saudaveis, mas nao enviam. Para interromper os processos por completo:
+```bash
+podman compose stop scheduler watcher
+podman compose start scheduler watcher
+```
+Depois de reiniciar, confirme o modo configuracao e os logs antes de liberar envios.
+
 Seguranca:
 - `ADMIN_SECRET_KEY` e obrigatorio e separado de `SCANNER_TOKEN`.
-- O cookie admin usa `SameSite=Lax`; em producao/HTTPS tambem deve usar `secure`.
+- Em `ENV=prod`, o startup recusa usuario ausente, senha administrativa com menos de 14 caracteres ou pouca variedade, chave de sessao com menos de 32 caracteres variados, token do scanner fraco e cookie inseguro.
+- O cookie admin usa `HttpOnly` e `SameSite=Lax`; em producao tambem e obrigatoriamente `Secure`.
 - A protecao CSRF e basica para uso interno. Publique a area admin somente em rede confiavel ou atras de VPN/proxy autenticado.
+
+### Credenciais que devem ser rotacionadas
+
+Considere comprometido todo valor que ja esteve em commit, log, mensagem ou imagem. Rotacione, sem registrar os novos valores no Git:
+
+- senha do PostgreSQL e URLs de banco que a contenham;
+- `SCANNER_TOKEN`, `ADMIN_PASSWORD` e `ADMIN_SECRET_KEY`;
+- `GEMINI_API_KEY`;
+- `SMTP_PASSWORD` e qualquer senha de aplicativo SMTP;
+- `META_PERMANENT_TOKEN` e credenciais associadas ao numero do WhatsApp;
+- certificados cliente/servidor Qlik, respectivas chaves privadas e, se aplicavel, `QLIK_XRFKEY`;
+- tokens ou credenciais eventualmente gravados em arquivos `*.log`, dumps, payloads e backups.
+
+Depois da rotacao, invalide/revogue os valores antigos nos respectivos provedores. Nao basta remove-los do Git.
+
+### Limpeza segura do historico Git
+
+Nao execute esta operacao no diretorio de trabalho com alteracoes locais. Combine uma janela com todos os colaboradores e use um clone espelho descartavel:
+
+```bash
+python -m pip install git-filter-repo
+git filter-repo --version
+git clone --mirror <URL-DO-REPOSITORIO> appwpp-sanitizado.git
+cd appwpp-sanitizado.git
+git filter-repo --path .env --path certificados/ --path-glob '*.qvf' --path-glob '*.pem' --path-glob '*.key' --path-glob '*.pfx' --path-glob '*.p12' --invert-paths
+git rev-list --objects --all | grep -E '(^|/)(\.env|certificados/)|\.(qvf|pem|key|pfx|p12)$'
+git fsck --full
+```
+
+O comando de verificacao nao deve listar arquivos sensiveis. Revise o clone, mantenha um backup restrito durante a janela e somente entao, com autorizacao e protecoes de branch coordenadas, publique o historico reescrito:
+
+```bash
+git push --force --mirror
+```
+
+Todos os clones e branches antigos precisam ser descartados ou reclonados. Reescrever o historico altera hashes de commits e pode interromper PRs, tags e automacoes. Mesmo depois da limpeza, rotacione todas as credenciais antigas.
 
 ### Boas praticas de operacao
 
@@ -79,6 +136,20 @@ Seguranca:
 - Confira o Historico depois do primeiro disparo e investigue estados `Erro` ou `Deduplicado`.
 - Use tokens `CURRENT` para acompanhamento corrente e `PREVIOUS` para fechamento do mes anterior.
 - Mantenha o admin atras de VPN ou proxy interno e use HTTPS com `ADMIN_COOKIE_SECURE=true`.
+
+### Checklist antes de liberar para gerencia
+
+1. Mantenha o **Modo configuracao** ativo durante todo o cadastro e homologacao.
+2. Confirme que `.env`, `certificados/`, `qvf/` e ambientes virtuais nao aparecem em `git ls-files` nem no contexto da imagem.
+3. Rotacione PostgreSQL, scanner, admin, Gemini, SMTP, WhatsApp e certificados/chaves Qlik que tenham sido expostos.
+4. Limpe o historico Git em clone espelho, revise o resultado e coordene a reescrita com todos os colaboradores.
+5. Configure `ENV=prod`, HTTPS, proxy/VPN, `ADMIN_COOKIE_SECURE=true`, senha admin forte e chaves distintas.
+6. Valide campos, valores, tokens resolvidos e a previa do relatorio no Qlik real.
+7. Deixe apenas o contato de teste ativo e faca um unico envio manual confirmado.
+8. Confira no **Historico** destinatario, origem, filtros, status e resposta sanitizada do provedor.
+9. Revise UTC/`APP_TIMEZONE`, cron e regra: quando `schedule_cron` existe no painel, ele tem prioridade sobre a regra periodica.
+10. Ative a regra e os destinatarios gerenciais somente depois da validacao, desativando o modo configuracao em janela acompanhada.
+11. Monitore `web`, `scheduler` e `watcher` no primeiro ciclo; diante de comportamento inesperado, reative imediatamente o modo configuracao.
 
 Pipeline em Python 3.11+ que monitora arquivos `.qvf`, calcula diffs estruturados, resume mudanças com Gemini e envia notificações por WhatsApp Cloud API e e-mail. Inclui scanner, webhook FastAPI, agendador e scripts utilitários.
 
