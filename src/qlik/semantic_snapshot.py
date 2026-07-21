@@ -1,7 +1,7 @@
 ﻿from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Callable, Optional, Tuple
 
 import pandas as pd
@@ -50,6 +50,12 @@ TOKEN_ALIASES = {
     "**CURRENT\\_MONTH\\_SHORT**": lambda now: MONTH_SHORT_PT[now.month],
     "**CURRENT_MONTH_NAME**": lambda now: MONTH_NAME_PT[now.month],
     "**CURRENT\\_MONTH\\_NAME**": lambda now: MONTH_NAME_PT[now.month],
+    "**PREVIOUS_YEAR**": lambda now: str((now.replace(day=1) - timedelta(days=1)).year),
+    "**PREVIOUS\\_YEAR**": lambda now: str((now.replace(day=1) - timedelta(days=1)).year),
+    "**PREVIOUS_MONTH_SHORT**": lambda now: MONTH_SHORT_PT[(now.replace(day=1) - timedelta(days=1)).month],
+    "**PREVIOUS\\_MONTH\\_SHORT**": lambda now: MONTH_SHORT_PT[(now.replace(day=1) - timedelta(days=1)).month],
+    "**PREVIOUS_MONTH_NAME**": lambda now: MONTH_NAME_PT[(now.replace(day=1) - timedelta(days=1)).month],
+    "**PREVIOUS\\_MONTH\\_NAME**": lambda now: MONTH_NAME_PT[(now.replace(day=1) - timedelta(days=1)).month],
 }
 
 KPI_TYPES = {"kpi"}
@@ -248,7 +254,7 @@ def capture_semantic_snapshot(
             cfg = get_panel_config(db, panel_id)
     except Exception as exc:
         logger.exception("Falha ao carregar config do painel panel_id=%s: %s", panel_id, exc)
-        return {}
+        raise
 
     app_id = cfg.get("app_id")
     objects = cfg.get("objects") or []
@@ -267,7 +273,8 @@ def capture_semantic_snapshot(
             diagnostics(["Projeto", "Ano Reportado", "Mês Reportado"])
     except Exception as exc:
         logger.exception("Falha ao abrir app %s do painel %s: %s", app_id, panel_id, exc)
-        return {}
+        engine_client.close()
+        raise
 
     result: Dict[str, Any] = {}
 
@@ -286,7 +293,7 @@ def capture_semantic_snapshot(
                     engine_client.apply_selections(
                         baseline_selections,
                         clear_first=not clear_before_baseline,
-                        validate_activation=False,
+                        validate_activation=True,
                     )
                 result["baseline"] = _capture_objects_current_state(
                     objects=objects,
@@ -305,6 +312,8 @@ def capture_semantic_snapshot(
                 )
             except Exception as exc:
                 logger.exception("Falha ao capturar baseline do painel %s: %s", panel_id, exc)
+                if baseline_selections:
+                    raise
                 result["baseline"] = {}
 
         # 4) cenários (com filtro)
@@ -326,7 +335,7 @@ def capture_semantic_snapshot(
                     engine_client.apply_selections(
                         selections,
                         clear_first=True,
-                        validate_activation=False,
+                        validate_activation=True,
                     )
                     scenarios_out[sc_name] = _capture_objects_current_state(
                         objects=objects,
@@ -345,6 +354,8 @@ def capture_semantic_snapshot(
                     )
                 except Exception as exc:
                     logger.exception("Falha ao capturar cenário '%s' do painel %s: %s", sc_name, panel_id, exc)
+                    if selections:
+                        raise
                     scenarios_out[sc_name] = {}
 
             result["scenarios"] = scenarios_out

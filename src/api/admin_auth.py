@@ -59,6 +59,10 @@ def _secret(settings: Settings) -> str:
     return settings.admin_secret_key
 
 
+def validate_admin_configuration(settings: Settings) -> None:
+    _secret(settings)
+
+
 def create_session_token(username: str, settings: Settings) -> str:
     payload = {"sub": username, "exp": int(time.time()) + TOKEN_TTL_SECONDS, "nonce": secrets.token_urlsafe(12)}
     payload_raw = _b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -98,7 +102,7 @@ def set_admin_cookie(response: Response, token: str, settings: Settings) -> None
 
 
 def clear_admin_cookie(response: Response) -> None:
-    response.delete_cookie(SESSION_COOKIE)
+    response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="lax")
 
 
 def get_db_session():

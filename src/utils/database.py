@@ -45,6 +45,7 @@ class Panel(Base):
         onupdate=func.now(),
     )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
+    notifications_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
     schedule_cron: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, comment="Ex: '0 8 * * *' para 8h todo dia")
     last_scheduled_notification_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -196,6 +197,9 @@ class PanelNotificationRule(Base):
     channel: Mapped[str] = mapped_column(String(20), nullable=False, server_default="both", default="both")
     cron_expression: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true", default=True)
+    notifications_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     send_if_no_change: Mapped[Optional[bool]] = mapped_column(
         Boolean, nullable=True, server_default="false", default=False
     )
@@ -256,6 +260,14 @@ class NotificationDelivery(Base):
     panel_id: Mapped[Optional[int]] = mapped_column(ForeignKey("panels.id"), nullable=True, index=True)
     panel_object_id: Mapped[Optional[int]] = mapped_column(ForeignKey("panel_objects.id"), nullable=True)
     contact_id: Mapped[Optional[int]] = mapped_column(ForeignKey("contacts.id"), nullable=True, index=True)
+    rule_panel_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    reference_period: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
+    dedup_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, unique=True, index=True)
+    trigger_type: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, index=True)
+    original_filter_config: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    resolved_filter_config: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    applied_selections: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(JSON, nullable=True)
+    dedup_reason: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     channel: Mapped[str] = mapped_column(String(20), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -272,6 +284,20 @@ class NotificationDelivery(Base):
     panel: Mapped[Optional[Panel]] = relationship("Panel")
     contact: Mapped[Optional[Contact]] = relationship("Contact")
     panel_object: Mapped[Optional[PanelObject]] = relationship("PanelObject")
+
+
+class NotificationControl(Base):
+    """Singleton controlling automatic notifications while the system is configured."""
+
+    __tablename__ = "notification_controls"
+
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    notifications_paused: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false", default=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SystemRun(Base):

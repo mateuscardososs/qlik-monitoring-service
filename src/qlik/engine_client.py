@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import ssl
@@ -19,6 +20,11 @@ logger = logging.getLogger("qlik.engine_client")
 SET_ANALYSIS_RE = re.compile(r"\{\s*<")
 BRACKET_FIELD_RE = re.compile(r"\[([^\]]+)\]")
 TEMP_FIELD_RE = re.compile(r"(data|date|ano|year|mes|m[eê]s|month|cria|inicio|fatur)", re.IGNORECASE)
+SELECTED_FIELD_STATES = {"S", "L", "XS", "XL"}
+
+
+class QlikSelectionError(RuntimeError):
+    """A configured field/value could not be kept selected in the Qlik app."""
 
 
 def _to_bool(value: str | None, default: bool = False) -> bool:
@@ -428,6 +434,190 @@ class QlikEngineClient:
         field_names.sort(key=str.lower)
         return field_names
 
+    def get_available_fields(self, *, include_sys_vars: bool = False) -> List[Dict[str, Any]]:
+        """Return field metadata exposed by GetTablesAndKeys for the open app."""
+        result = self._send_request(
+            "GetTablesAndKeys",
+            [
+                {"qcx": 1000, "qcy": 1000},
+                {"qcx": 0, "qcy": 0},
+                30,
+                False,
+                include_sys_vars,
+                False,
+            ],
+            handle=self._require_doc_handle(),
+        )
+
+        fields_by_name: Dict[str, Dict[str, Any]] = {}
+        for table in result.get("qtr") or []:
+            if not isinstance(table, dict):
+                continue
+            table_name = str(table.get("qName") or "").strip()
+            for field in table.get("qFields") or []:
+                if not isinstance(field, dict):
+                    continue
+                name = str(field.get("qName") or "").strip()
+                if not name:
+                    continue
+
+                tags = [str(tag) for tag in (field.get("qTags") or []) if str(tag).strip()]
+                distinct_count = next(
+                    (
+                        field.get(key)
+                        for key in ("qCardinal", "qNoOfDistinctValues", "qDistinctValues")
+                        if isinstance(field.get(key), int)
+                    ),
+                    None,
+                )
+                item = fields_by_name.setdefault(
+                    name,
+                    {
+                        "name": name,
+                        "distinct_count": distinct_count,
+                        "tags": [],
+                        "type": None,
+                        "tables": [],
+                    },
+                )
+                if item["distinct_count"] is None and distinct_count is not None:
+                    item["distinct_count"] = distinct_count
+                for tag in tags:
+                    if tag not in item["tags"]:
+                        item["tags"].append(tag)
+                if table_name and table_name not in item["tables"]:
+                    item["tables"].append(table_name)
+
+        for item in fields_by_name.values():
+            normalized_tags = {tag.casefold() for tag in item["tags"]}
+            if "$date" in normalized_tags or "$timestamp" in normalized_tags:
+                item["type"] = "date"
+            elif "$numeric" in normalized_tags or "$integer" in normalized_tags:
+                item["type"] = "numeric"
+            elif "$text" in normalized_tags or "$ascii" in normalized_tags:
+                item["type"] = "text"
+
+        return sorted(fields_by_name.values(), key=lambda item: item["name"].casefold())
+
+    def get_field_values(
+        self,
+        field_name: str,
+        *,
+        limit: int = 200,
+        search: str = "",
+        max_scan: int = 100_000,
+    ) -> Dict[str, Any]:
+        """List real qText values for a field without changing app selections."""
+        normalized_field = str(field_name or "").strip()
+        if not normalized_field:
+            raise ValueError("Field name is required")
+        limit = max(1, min(int(limit), 1000))
+        max_scan = max(limit, int(max_scan))
+        search_term = str(search or "").strip().casefold()
+        session_object_id: Optional[str] = None
+
+        definition = {
+            "qProp": {
+                "qInfo": {"qType": "admin-field-values"},
+                "qListObjectDef": {
+                    "qStateName": "$",
+                    "qDef": {
+                        "qFieldDefs": [normalized_field],
+                        "qSortCriterias": [{"qSortByAscii": 1}],
+                    },
+                    "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 1, "qWidth": 1}],
+                },
+            }
+        }
+
+        try:
+            created = self._send_request("CreateSessionObject", definition, handle=self._require_doc_handle())
+            list_handle = (created.get("qReturn") or {}).get("qHandle")
+            if list_handle is None:
+                raise RuntimeError("Engine did not return a handle for the field list")
+
+            layout = self._send_request("GetLayout", {}, handle=list_handle).get("qLayout", {})
+            session_object_id = (layout.get("qInfo") or {}).get("qId")
+            list_object = layout.get("qListObject") or {}
+            cells, total, scanned, truncated = self._get_list_object_cells(
+                list_handle,
+                list_object=list_object,
+                max_scan=max_scan,
+                stop_after_matches=limit,
+                search_term=search_term,
+            )
+            values = [
+                {
+                    "text": str(cell.get("qText") or ""),
+                    "num": cell.get("qNum"),
+                    "state": cell.get("qState"),
+                    "elem_number": cell.get("qElemNumber"),
+                }
+                for cell in cells[:limit]
+            ]
+
+            return {
+                "field": normalized_field,
+                "values": values,
+                "total_distinct": total or None,
+                "scanned": scanned,
+                "truncated": truncated,
+            }
+        finally:
+            self._destroy_session_object_if_possible(session_object_id)
+
+    def _get_list_object_cells(
+        self,
+        list_handle: int,
+        *,
+        list_object: Dict[str, Any],
+        max_scan: int = 100_000,
+        stop_after_matches: Optional[int] = None,
+        search_term: str = "",
+    ) -> tuple[List[Dict[str, Any]], int, int, bool]:
+        total = int(((list_object.get("qSize") or {}).get("qcy")) or 0)
+        normalized_search = str(search_term or "").casefold()
+        matched_cells: List[Dict[str, Any]] = []
+        scanned = 0
+        page_size = 1000
+
+        while scanned < max_scan and (total <= 0 or scanned < total):
+            height = min(page_size, max_scan - scanned)
+            page_result = self._send_request(
+                "GetListObjectData",
+                {
+                    "qPath": "/qListObjectDef",
+                    "qPages": [{"qTop": scanned, "qLeft": 0, "qHeight": height, "qWidth": 1}],
+                },
+                handle=list_handle,
+            )
+            rows = [
+                row
+                for page in (page_result.get("qDataPages") or [])
+                if isinstance(page, dict)
+                for row in (page.get("qMatrix") or [])
+                if isinstance(row, list)
+            ]
+            if not rows:
+                break
+
+            for row in rows:
+                cell = row[0] if row and isinstance(row[0], dict) else None
+                if not isinstance(cell, dict):
+                    continue
+                if normalized_search and normalized_search not in str(cell.get("qText") or "").casefold():
+                    continue
+                matched_cells.append(cell)
+                if stop_after_matches and len(matched_cells) >= stop_after_matches:
+                    break
+
+            scanned += len(rows)
+            if (stop_after_matches and len(matched_cells) >= stop_after_matches) or len(rows) < height:
+                break
+
+        truncated = bool((total and scanned < total) or (not total and scanned >= max_scan))
+        return matched_cells, total, scanned, truncated
+
     def log_field_name_diagnostics(self, search_terms: Optional[List[str]] = None) -> None:
         terms = [term for term in (search_terms or []) if isinstance(term, str) and term.strip()]
         try:
@@ -681,7 +871,11 @@ class QlikEngineClient:
         def _via_selection_session_object(definition: Dict[str, Any], label: str) -> Optional[List[Dict[str, Any]]]:
             session_id: Optional[str] = None
             try:
-                result = self._send_request("CreateSessionObject", definition, handle=self._require_doc_handle())
+                result = self._send_request(
+                    "CreateSessionObject",
+                    {"qProp": definition},
+                    handle=self._require_doc_handle(),
+                )
                 handle = (result.get("qReturn") or {}).get("qHandle")
                 if handle is None:
                     return []
@@ -825,7 +1019,25 @@ class QlikEngineClient:
                 )
 
     def _normalize_selection_value(self, value: Any) -> str:
-        return str(value or "").strip().lower()
+        return str(value or "").strip().casefold()
+
+    def _numeric_selection_value(self, value: Any) -> Optional[float]:
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        return numeric if math.isfinite(numeric) else None
+
+    def _selection_value_matches_cell(self, requested: Any, cell: Dict[str, Any]) -> bool:
+        text_value = cell.get("qText") if "qText" in cell else cell.get("text")
+        numeric_value = cell.get("qNum") if "qNum" in cell else cell.get("num")
+        if self._normalize_selection_value(requested) == self._normalize_selection_value(text_value):
+            return True
+        requested_num = self._numeric_selection_value(requested)
+        cell_num = self._numeric_selection_value(numeric_value)
+        return requested_num is not None and cell_num is not None and requested_num == cell_num
 
     def _is_field_active_in_selections(self, selections: List[Dict[str, Any]], field: str) -> bool:
         normalized_field = self._normalize_selection_value(field)
@@ -833,6 +1045,76 @@ class QlikEngineClient:
             if self._normalize_selection_value(item.get("field")) == normalized_field:
                 return True
         return False
+
+    def get_final_selection_state(self, selections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Return exact requested values and their final Qlik selection states."""
+        selection_summary = self.get_current_selections()
+        final_state: List[Dict[str, Any]] = []
+
+        for selection in selections:
+            if not isinstance(selection, dict):
+                continue
+            field = str(selection.get("field") or "").strip()
+            requested_values = selection.get("values") or []
+            if not field or not isinstance(requested_values, list):
+                continue
+
+            selected_values: List[Dict[str, Any]] = []
+            inactive_values: List[Any] = []
+            for requested in requested_values:
+                lookup = self.get_field_values(field, limit=50, search=str(requested))
+                candidates = lookup.get("values") or []
+                matched = next(
+                    (
+                        candidate
+                        for candidate in candidates
+                        if self._selection_value_matches_cell(requested, candidate)
+                    ),
+                    None,
+                )
+                if matched is None and self._numeric_selection_value(requested) is not None:
+                    lookup = self.get_field_values(field, limit=1000)
+                    matched = next(
+                        (
+                            candidate
+                            for candidate in (lookup.get("values") or [])
+                            if self._selection_value_matches_cell(requested, candidate)
+                        ),
+                        None,
+                    )
+
+                if matched and matched.get("state") in SELECTED_FIELD_STATES:
+                    selected_values.append(
+                        {
+                            "requested": requested,
+                            "text": matched.get("text"),
+                            "num": matched.get("num"),
+                            "state": matched.get("state"),
+                        }
+                    )
+                else:
+                    inactive_values.append(requested)
+
+            summary = next(
+                (
+                    item
+                    for item in selection_summary
+                    if self._normalize_selection_value(item.get("field")) == self._normalize_selection_value(field)
+                ),
+                None,
+            )
+            final_state.append(
+                {
+                    "field": field,
+                    "requested_values": requested_values,
+                    "selected_values": selected_values,
+                    "inactive_values": inactive_values,
+                    "active": bool(requested_values) and not inactive_values,
+                    "selection_summary": summary,
+                }
+            )
+
+        return final_state
 
     def _diagnose_selection_via_field_handle(
         self,
@@ -901,7 +1183,7 @@ class QlikEngineClient:
                     "qListObjectDef": {
                         "qStateName": state_name,
                         "qDef": {"qFieldDefs": [field]},
-                        "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 1000, "qWidth": 1}],
+                        "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 1, "qWidth": 1}],
                     },
                 }
             }
@@ -927,25 +1209,40 @@ class QlikEngineClient:
             layout = self._send_request("GetLayout", {}, handle=list_handle).get("qLayout", {})
             session_object_id = (layout.get("qInfo") or {}).get("qId")
             list_object = layout.get("qListObject") or {}
-            pages = list_object.get("qDataPages") or []
+            cells, _total, _scanned, _truncated = self._get_list_object_cells(
+                list_handle,
+                list_object=list_object,
+            )
 
-            expected = {self._normalize_selection_value(value) for value in values}
             matched_elem_numbers: List[int] = []
-            for page in pages:
-                for row in page.get("qMatrix") or []:
-                    if not isinstance(row, list):
-                        continue
-                    for cell in row:
-                        if not isinstance(cell, dict):
-                            continue
-                        elem = cell.get("qElemNumber")
-                        if not isinstance(elem, int):
-                            continue
-                        qtext = self._normalize_selection_value(cell.get("qText"))
-                        if qtext in expected:
-                            matched_elem_numbers.append(elem)
+            matched_values: List[Dict[str, Any]] = []
+            missing_values: List[Any] = []
+            for requested in values:
+                matched = next(
+                    (
+                        cell
+                        for cell in cells
+                        if isinstance(cell.get("qElemNumber"), int)
+                        and self._selection_value_matches_cell(requested, cell)
+                    ),
+                    None,
+                )
+                if matched is None:
+                    missing_values.append(requested)
+                    continue
+                elem_number = matched["qElemNumber"]
+                if elem_number not in matched_elem_numbers:
+                    matched_elem_numbers.append(elem_number)
+                matched_values.append(
+                    {
+                        "requested": requested,
+                        "text": matched.get("qText"),
+                        "num": matched.get("qNum"),
+                        "elem_number": elem_number,
+                    }
+                )
 
-            if not matched_elem_numbers:
+            if missing_values:
                 sample_values = [
                     {
                         "qText": cell.get("qText"),
@@ -953,17 +1250,13 @@ class QlikEngineClient:
                         "qState": cell.get("qState"),
                         "qElemNumber": cell.get("qElemNumber"),
                     }
-                    for page in pages
-                    for row in (page.get("qMatrix") or [])
-                    if isinstance(row, list)
-                    for cell in row
-                    if isinstance(cell, dict)
+                    for cell in cells
                 ][:20]
-                raise RuntimeError(
-                    f"No qElemNumber found for expected qText values in field '{field}'. sample_values={sample_values}"
+                raise QlikSelectionError(
+                    f"Valor não encontrado em {field}: {missing_values}. Valores disponíveis (amostra): {sample_values}"
                 )
 
-            return self._send_request(
+            result = self._send_request(
                 "SelectListObjectValues",
                 {
                     "qPath": "/qListObjectDef",
@@ -973,6 +1266,9 @@ class QlikEngineClient:
                 },
                 handle=list_handle,
             )
+            if result.get("qSuccess") is False:
+                raise QlikSelectionError(f"O Qlik recusou a seleção do campo {field}: {values}")
+            return {"result": result, "matched_values": matched_values}
         finally:
             self._destroy_session_object_if_possible(session_object_id)
 
@@ -983,33 +1279,31 @@ class QlikEngineClient:
         clear_first: bool = False,
         state_name: str = "$",
         validate_activation: bool = True,
-    ) -> None:
+    ) -> List[Dict[str, Any]]:
         """
         Applies selections in the current app.
         selections: [{"field": "Instancia", "values": ["1G"]}, ...]
         """
         if not selections:
-            return
+            return []
 
         if clear_first:
             self.clear_all()
 
         self._require_doc_handle()
 
+        applied_selections: List[Dict[str, Any]] = []
         for sel in selections:
             if not isinstance(sel, dict):
-                continue
+                raise QlikSelectionError("Configuração de filtro inválida: cada seleção deve ser um objeto JSON.")
 
             field = sel.get("field")
             values = sel.get("values", [])
 
             if not field or not isinstance(values, list) or not values:
-                logger.info(
-                    "Selection ignored due to invalid config field=%s values=%s",
-                    field,
-                    values,
+                raise QlikSelectionError(
+                    f"Configuração de filtro inválida para o campo {field or '(sem nome)'}. Informe uma lista de valores."
                 )
-                continue
 
             logger.info("Applying filter state=%s field=%s values=%s", state_name, field, values)
 
@@ -1020,14 +1314,7 @@ class QlikEngineClient:
                     state_name=state_name,
                 )
 
-                if validate_activation:
-                    current_selections = self.get_current_selections()
-                    field_active = self._is_field_active_in_selections(current_selections, field)
-                    if not field_active:
-                        raise RuntimeError(
-                            "Selection did not become active in current selections "
-                            f"(field={field}, state={state_name}, current_selections={current_selections})"
-                        )
+                applied_selections.append({"field": str(field), "values": list(values)})
 
                 logger.info(
                     "Selection applied successfully state=%s field=%s values=%s result=%s",
@@ -1037,12 +1324,6 @@ class QlikEngineClient:
                     result,
                 )
             except Exception as exc:
-                self._diagnose_selection_via_field_handle(
-                    field=field,
-                    values=values,
-                    state_name=state_name,
-                    original_error=exc,
-                )
                 logger.error(
                     "Selection failed state=%s field=%s values=%s error=%s",
                     state_name,
@@ -1050,11 +1331,22 @@ class QlikEngineClient:
                     values,
                     exc,
                 )
-                raise RuntimeError(
-                    f"Failed to apply filter for field '{field}' with values {values}: {exc}"
+                raise QlikSelectionError(
+                    f"Não foi possível aplicar o filtro no campo '{field}' com os valores {values}: {exc}"
                 ) from exc
             finally:
                 self._log_selection_diagnostics_after_filter(field, values, state_name)
+
+        final_state = self.get_final_selection_state(applied_selections)
+        if validate_activation:
+            inactive = [item for item in final_state if not item.get("active")]
+            if inactive:
+                details = [
+                    {"field": item.get("field"), "inactive_values": item.get("inactive_values")}
+                    for item in inactive
+                ]
+                raise QlikSelectionError(f"Filtro não aplicado no estado final do Qlik: {details}")
+        return final_state
 
     def _expression_has_set_analysis(self, expression: Any) -> bool:
         if expression is None:

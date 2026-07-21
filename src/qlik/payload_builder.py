@@ -14,6 +14,12 @@ def build_webhook_payload(
     instrucoes: Optional[str] = None,
     notification_channel: Optional[str] = None,
     rule_object_id: Optional[str] = None,
+    notification_rule_id: Optional[int] = None,
+    reference_period: Optional[str] = None,
+    trigger_type: Optional[str] = None,
+    filter_config: Optional[Dict[str, Any]] = None,
+    resolved_filter_config: Optional[Dict[str, Any]] = None,
+    applied_selections: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Constrói o payload esperado por api.webhook.WebhookPayload.
@@ -36,6 +42,12 @@ def build_webhook_payload(
         "authorized_contacts": list(authorized_contacts),
         "notification_channel": notification_channel,
         "rule_object_id": rule_object_id,
+        "notification_rule_id": notification_rule_id,
+        "reference_period": reference_period,
+        "trigger_type": trigger_type,
+        "filter_config": filter_config,
+        "resolved_filter_config": resolved_filter_config,
+        "applied_selections": applied_selections or [],
         "instrucoes": instrucoes
         or "Gerar texto breve e executivo com mudanças (de / para) e percentuais.",
     }

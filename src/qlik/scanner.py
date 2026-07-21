@@ -261,6 +261,12 @@ def _build_payload(
     semantic_diff: Optional[List[str]] = None,
     notification_channel: Optional[str] = None,
     rule_object_id: Optional[str] = None,
+    notification_rule_id: Optional[int] = None,
+    reference_period: Optional[str] = None,
+    trigger_type: Optional[str] = None,
+    filter_config: Optional[Dict[str, Any]] = None,
+    resolved_filter_config: Optional[Dict[str, Any]] = None,
+    applied_selections: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Wrapper para manter compatibilidade com scheduler/tests."""
     return build_webhook_payload(
@@ -270,6 +276,12 @@ def _build_payload(
         semantic_diff=semantic_diff,
         notification_channel=notification_channel,
         rule_object_id=rule_object_id,
+        notification_rule_id=notification_rule_id,
+        reference_period=reference_period,
+        trigger_type=trigger_type,
+        filter_config=filter_config,
+        resolved_filter_config=resolved_filter_config,
+        applied_selections=applied_selections,
     )
 
 
@@ -331,9 +343,10 @@ def _process_result(
                 sem_session.commit()
         except Exception as exc:
             sem_session.rollback()
-            logger.warning(
+            logger.error(
                 "Falha ao capturar snapshot semântico: %s", exc, extra=context
             )
+            return
         finally:
             sem_session.close()
 

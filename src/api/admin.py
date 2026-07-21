@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy import and_, desc, func, select
 from sqlalchemy.orm import Session
@@ -19,14 +19,17 @@ from api.admin_auth import (
     get_db_session,
     seed_admin_user,
     set_admin_cookie,
+    validate_admin_configuration,
     verify_password,
 )
 from api.admin_schemas import (
+    ConfirmedSendRequest,
     ContactIn,
     ContactPatch,
     LoginRequest,
     NotificationRuleIn,
     NotificationRulePatch,
+    NotificationControlPatch,
     PanelIn,
     PanelObjectIn,
     PanelObjectPatch,
@@ -35,15 +38,17 @@ from api.admin_schemas import (
     PermissionPatch,
 )
 from configs.settings import PermissionLevel, Settings, get_settings
-from qlik.engine_client import QlikEngineClient
+from qlik.engine_client import QlikEngineClient, QlikSelectionError
+from qlik.filter_diagnostics import diagnose_filters
 from qlik.notification_service import WebhookNotificationService
 from qlik.semantic_diff import compute_semantic_diff
-from qlik.semantic_snapshot import capture_semantic_snapshot
+from qlik.semantic_snapshot import capture_semantic_snapshot, resolve_dynamic_filter_tokens
 from utils.database import (
     AdminUser,
     Contact,
     ContactPanelPermission,
     NotificationDelivery,
+    NotificationControl,
     Panel,
     PanelHash,
     PanelNotificationRule,
@@ -55,6 +60,7 @@ from utils.database import (
     init_engine,
 )
 from utils.repo import Repo
+from utils.notification_control import get_notification_control
 
 router = APIRouter()
 api = APIRouter(prefix="/admin/api", tags=["admin"], dependencies=[Depends(get_current_admin)])
@@ -65,6 +71,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "admin_static"
 
 
 def bootstrap_admin(settings: Settings) -> None:
+    validate_admin_configuration(settings)
     init_engine(settings.database_url)
     if settings.environment.lower() != "prod":
         create_all()
@@ -93,6 +100,7 @@ def _panel_payload(panel: Panel, db: Session) -> dict[str, Any]:
                 "created_at",
                 "updated_at",
                 "is_active",
+                "notifications_paused",
             ],
         ),
         "hash": latest_hash.sha256 if latest_hash else None,
@@ -129,8 +137,8 @@ def _permission_payload(permission: ContactPanelPermission) -> dict[str, Any]:
     }
 
 
-def _rule_payload(rule: PanelNotificationRule) -> dict[str, Any]:
-    return _model_dict(
+def _rule_payload(rule: PanelNotificationRule, db: Session | None = None) -> dict[str, Any]:
+    payload = _model_dict(
         rule,
         [
             "panel_id",
@@ -142,8 +150,45 @@ def _rule_payload(rule: PanelNotificationRule) -> dict[str, Any]:
             "cron_expression",
             "send_if_no_change",
             "is_active",
+            "notifications_paused",
+            "last_checked_at",
+            "next_run_at",
         ],
     )
+    if db is not None:
+        panel = db.get(Panel, rule.panel_id)
+        payload["panel_name"] = panel.name if panel else None
+        payload["recipient_count"] = db.scalar(
+            select(func.count())
+            .select_from(ContactPanelPermission)
+            .join(Contact, Contact.id == ContactPanelPermission.contact_id)
+            .where(ContactPanelPermission.panel_id == rule.panel_id)
+            .where(ContactPanelPermission.is_active.is_(True))
+            .where(Contact.is_active.is_(True))
+        ) or 0
+        last_dedup = db.execute(
+            select(NotificationDelivery)
+            .where(NotificationDelivery.rule_panel_id == rule.panel_id)
+            .where(NotificationDelivery.status == "deduplicated")
+            .order_by(desc(NotificationDelivery.created_at))
+            .limit(1)
+        ).scalar_one_or_none()
+        payload["last_deduplicated_at"] = last_dedup.created_at if last_dedup else None
+    return payload
+
+
+_SENSITIVE_KEYS = ("token", "password", "secret", "authorization", "certificate", "client_key")
+
+
+def _sanitize_for_admin(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(key): "[oculto]" if any(marker in str(key).lower() for marker in _SENSITIVE_KEYS) else _sanitize_for_admin(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_for_admin(item) for item in value]
+    return value
 
 
 def _semantic_snapshot_has_values(snapshot: Any) -> bool:
@@ -160,19 +205,54 @@ def _semantic_snapshot_has_values(snapshot: Any) -> bool:
     return False
 
 
+def _active_object_config(db: Session, panel_id: int) -> list[dict[str, Any]]:
+    records = db.execute(
+        select(PanelObject)
+        .where(PanelObject.panel_id == panel_id)
+        .where(PanelObject.is_active.is_(True))
+        .order_by(PanelObject.position, PanelObject.name)
+    ).scalars().all()
+    return [
+        {
+            "id": item.object_id,
+            "type": item.object_type,
+            "name": item.name or item.object_id,
+            "position": item.position,
+        }
+        for item in records
+    ]
+
+
+def _filter_audit_context(panel: Panel) -> dict[str, Any]:
+    original = panel.filter_config or {}
+    resolved = resolve_dynamic_filter_tokens(original)
+    return {
+        "filter_config": original,
+        "resolved_filter_config": resolved,
+        "applied_selections": resolved.get("selections") or [],
+    }
+
+
 def _delivery_payload(delivery: NotificationDelivery) -> dict[str, Any]:
     return {
         "id": delivery.id,
         "panel_id": delivery.panel_id,
         "panel_object_id": delivery.panel_object_id,
         "contact_id": delivery.contact_id,
+        "rule_panel_id": delivery.rule_panel_id,
+        "reference_period": delivery.reference_period,
+        "trigger_type": delivery.trigger_type,
+        "original_filter_config": delivery.original_filter_config,
+        "resolved_filter_config": delivery.resolved_filter_config,
+        "applied_selections": delivery.applied_selections or [],
+        "dedup_reason": delivery.dedup_reason,
         "channel": delivery.channel,
         "status": delivery.status,
         "summary": delivery.summary,
         "message": delivery.message,
         "error": delivery.error,
         "attempts": delivery.attempts,
-        "provider_response": delivery.provider_response,
+        "provider_response": _sanitize_for_admin(delivery.provider_response),
         "created_at": delivery.created_at,
         "panel_name": delivery.panel.name if delivery.panel else None,
         "object_name": delivery.panel_object.name if delivery.panel_object else None,
@@ -239,7 +319,7 @@ async def login(
     check_login_rate_limit(request, payload.username)
     user = db.execute(select(AdminUser).where(AdminUser.username == payload.username)).scalar_one_or_none()
     if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Usuario ou senha invalidos.")
     clear_login_rate_limit(request, payload.username)
     try:
         token = create_session_token(user.username, settings)
@@ -262,11 +342,22 @@ async def me(admin: AdminUser = Depends(get_current_admin)) -> dict[str, Any]:
 
 @api.get("/dashboard")
 async def dashboard(db: Session = Depends(get_db_session)) -> dict[str, Any]:
+    notification_control = get_notification_control(db, create=True)
+    db.commit()
+    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     counts = {
         "panels": db.scalar(select(func.count()).select_from(Panel)) or 0,
+        "panels_active": db.scalar(select(func.count()).select_from(Panel).where(Panel.is_active.is_(True))) or 0,
         "objects": db.scalar(select(func.count()).select_from(PanelObject)) or 0,
+        "objects_active": db.scalar(select(func.count()).select_from(PanelObject).where(PanelObject.is_active.is_(True))) or 0,
         "contacts": db.scalar(select(func.count()).select_from(Contact)) or 0,
+        "contacts_active": db.scalar(select(func.count()).select_from(Contact).where(Contact.is_active.is_(True))) or 0,
         "deliveries": db.scalar(select(func.count()).select_from(NotificationDelivery)) or 0,
+        "deliveries_today": db.scalar(
+            select(func.count()).select_from(NotificationDelivery)
+            .where(NotificationDelivery.created_at >= today)
+            .where(NotificationDelivery.status == "sent")
+        ) or 0,
     }
     recent_deliveries = db.execute(
         select(NotificationDelivery).order_by(desc(NotificationDelivery.created_at)).limit(8)
@@ -276,7 +367,7 @@ async def dashboard(db: Session = Depends(get_db_session)) -> dict[str, Any]:
     ).scalars().all()
     errors = db.execute(
         select(NotificationDelivery)
-        .where(NotificationDelivery.status != "sent")
+        .where(NotificationDelivery.status == "error")
         .order_by(desc(NotificationDelivery.created_at))
         .limit(8)
     ).scalars().all()
@@ -288,6 +379,50 @@ async def dashboard(db: Session = Depends(get_db_session)) -> dict[str, Any]:
             for item in latest_runs
         ],
         "recent_errors": [_delivery_payload(item) for item in errors],
+        "upcoming_rules": [
+            _rule_payload(item, db)
+            for item in db.execute(
+                select(PanelNotificationRule)
+                .where(PanelNotificationRule.is_active.is_(True))
+                .where(PanelNotificationRule.notifications_paused.is_(False))
+                .order_by(PanelNotificationRule.next_run_at.asc().nullslast())
+                .limit(5)
+            ).scalars().all()
+        ],
+        "notification_control": {
+            "notifications_paused": notification_control.notifications_paused,
+            "updated_at": notification_control.updated_at,
+        },
+    }
+
+
+@api.get("/notification-control")
+async def get_notification_control_state(db: Session = Depends(get_db_session)) -> dict[str, Any]:
+    control = get_notification_control(db, create=True)
+    db.commit()
+    db.refresh(control)
+    return {
+        "notifications_paused": control.notifications_paused,
+        "updated_at": control.updated_at,
+    }
+
+
+@api.patch("/notification-control")
+async def update_notification_control_state(
+    payload: NotificationControlPatch,
+    db: Session = Depends(get_db_session),
+) -> dict[str, Any]:
+    control = get_notification_control(db, create=True)
+    control.notifications_paused = payload.notifications_paused
+    db.commit()
+    db.refresh(control)
+    logger.warning(
+        "Controle global de notificacoes alterado paused=%s",
+        control.notifications_paused,
+    )
+    return {
+        "notifications_paused": control.notifications_paused,
+        "updated_at": control.updated_at,
     }
 
 
@@ -306,15 +441,18 @@ async def system_status(settings: Settings = Depends(get_settings), db: Session 
         "SMTP_USERNAME": bool(settings.smtp_username),
         "SMTP_PASSWORD": bool(settings.smtp_password),
         "ADMIN_USERNAME": bool(settings.admin_username),
+        "ADMIN_SECRET_KEY": bool(settings.admin_secret_key),
     }
     latest_runs = db.execute(
         select(SystemRun).order_by(desc(SystemRun.started_at)).limit(10)
     ).scalars().all()
     return {
         "webhook": "online",
+        "database": "online",
         "qlik_configured": bool(settings.qlik_host),
         "whatsapp_configured": bool(settings.meta_permanent_token and settings.meta_phone_number_id),
         "smtp_configured": bool(settings.smtp_username and settings.smtp_password),
+        "gemini_configured": bool(settings.gemini_api_key),
         "required_env": required,
         "runs": [
             _model_dict(item, ["id", "process_name", "started_at", "finished_at", "status", "error", "details"])
@@ -396,9 +534,112 @@ async def test_panel_qlik(
         client.close()
 
 
+@api.get("/panels/{panel_id}/fields")
+def list_panel_fields(
+    panel_id: int,
+    settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db_session),
+) -> dict[str, Any]:
+    panel = db.get(Panel, panel_id)
+    if panel is None:
+        raise HTTPException(status_code=404, detail="Painel não encontrado.")
+    if not panel.qlik_app_id:
+        raise HTTPException(status_code=400, detail="Informe o ID do aplicativo Qlik antes de listar campos.")
+
+    client = QlikEngineClient(settings)
+    try:
+        client.open_doc(panel.qlik_app_id)
+        fields = client.get_available_fields()
+        return {"panel_id": panel.id, "app_id": panel.qlik_app_id, "fields": fields}
+    except Exception as exc:
+        logger.exception("Falha ao listar campos Qlik panel_id=%s", panel_id)
+        raise HTTPException(
+            status_code=502,
+            detail="Não foi possível listar os campos do Qlik. Verifique a conexão e o ID do aplicativo.",
+        ) from exc
+    finally:
+        client.close()
+
+
+@api.get("/panels/{panel_id}/fields/{field_name}/values")
+def list_panel_field_values(
+    panel_id: int,
+    field_name: str,
+    limit: int = Query(default=200, ge=1, le=1000),
+    search: str = Query(default="", max_length=200),
+    settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db_session),
+) -> dict[str, Any]:
+    panel = db.get(Panel, panel_id)
+    if panel is None:
+        raise HTTPException(status_code=404, detail="Painel não encontrado.")
+    if not panel.qlik_app_id:
+        raise HTTPException(status_code=400, detail="Informe o ID do aplicativo Qlik antes de buscar valores.")
+
+    client = QlikEngineClient(settings)
+    try:
+        client.open_doc(panel.qlik_app_id)
+        fields = client.get_available_fields()
+        actual_field = next(
+            (item["name"] for item in fields if str(item.get("name") or "").casefold() == field_name.casefold()),
+            None,
+        )
+        if actual_field is None:
+            raise HTTPException(status_code=404, detail=f"Campo não encontrado: {field_name}")
+        client.clear_all()
+        result = client.get_field_values(actual_field, limit=limit, search=search)
+        return {"panel_id": panel.id, "search": search, **result}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Falha ao listar valores Qlik panel_id=%s field=%s", panel_id, field_name)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Não foi possível listar os valores do campo {field_name}.",
+        ) from exc
+    finally:
+        client.close()
+
+
+@api.post("/panels/{panel_id}/filters/test")
+def test_panel_filters(
+    panel_id: int,
+    filter_config: dict[str, Any] = Body(...),
+    settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db_session),
+) -> dict[str, Any]:
+    panel = db.get(Panel, panel_id)
+    if panel is None:
+        raise HTTPException(status_code=404, detail="Painel não encontrado.")
+    if not panel.qlik_app_id:
+        raise HTTPException(status_code=400, detail="Informe o ID do aplicativo Qlik antes de validar filtros.")
+    if not isinstance(filter_config.get("selections", []), list):
+        raise HTTPException(status_code=400, detail="O campo selections deve ser uma lista JSON.")
+    if not isinstance(filter_config.get("scenarios", []), list):
+        raise HTTPException(status_code=400, detail="O campo scenarios deve ser uma lista JSON.")
+
+    try:
+        return diagnose_filters(
+            engine_client=QlikEngineClient(settings),
+            app_id=panel.qlik_app_id,
+            filter_config=filter_config,
+            objects=_active_object_config(db, panel.id),
+        )
+    except QlikSelectionError as exc:
+        logger.warning("Filtro não permaneceu ativo no Qlik panel_id=%s error=%s", panel_id, exc)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Falha ao diagnosticar filtros Qlik panel_id=%s", panel_id)
+        raise HTTPException(
+            status_code=502,
+            detail="Não foi possível validar os filtros no Qlik. Consulte os logs técnicos do serviço web.",
+        ) from exc
+
+
 @api.post("/panels/{panel_id}/send-email")
 def send_panel_email(
     panel_id: int,
+    send_request: ConfirmedSendRequest,
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db_session),
 ) -> dict[str, Any]:
@@ -418,10 +659,16 @@ def send_panel_email(
         for contact in repo.get_authorized_contacts(panel.id, min_level)
         if contact.get("email")
     ]
+    if send_request.contact_id is not None:
+        authorized_contacts = [
+            contact
+            for contact in authorized_contacts
+            if contact.get("contact_id") == send_request.contact_id
+        ]
     if not authorized_contacts:
         raise HTTPException(
             status_code=400,
-            detail="Nenhum contato ativo com e-mail esta autorizado para este painel.",
+            detail="Nenhum contato ativo com e-mail esta autorizado para este painel ou destinatario.",
         )
 
     active_objects = db.execute(
@@ -441,6 +688,9 @@ def send_panel_email(
     if active_objects and panel.qlik_app_id:
         try:
             semantic_snapshot = capture_semantic_snapshot(panel.id, QlikEngineClient(settings))
+        except QlikSelectionError as exc:
+            logger.warning("Filtro não aplicado no disparo manual panel_id=%s error=%s", panel.id, exc)
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             logger.exception("Falha ao capturar objetos para disparo manual panel_id=%s", panel.id)
             raise HTTPException(
@@ -448,9 +698,20 @@ def send_panel_email(
                 detail="Nao foi possivel ler os objetos do Qlik para montar o e-mail.",
             ) from exc
         if not _semantic_snapshot_has_values(semantic_snapshot):
+            detail = "Filtro aplicado, mas nenhum objeto retornou dados para essa combinação."
+            try:
+                diagnostic = diagnose_filters(
+                    engine_client=QlikEngineClient(settings),
+                    app_id=panel.qlik_app_id,
+                    filter_config=panel.filter_config or {},
+                    objects=_active_object_config(db, panel.id),
+                )
+                detail = diagnostic.get("message") or detail
+            except Exception:
+                logger.exception("Falha no diagnóstico complementar de filtros panel_id=%s", panel.id)
             raise HTTPException(
                 status_code=502,
-                detail="Os objetos cadastrados foram lidos, mas nenhum valor foi retornado pelo Qlik.",
+                detail=detail,
             )
         semantic_diff = compute_semantic_diff(previous_semantic, semantic_snapshot) or semantic_diff
         repo.upsert_semantic_snapshot(panel.id, semantic_snapshot)
@@ -481,15 +742,20 @@ def send_panel_email(
         "authorized_contacts": authorized_contacts,
         "notification_channel": "email",
         "instrucoes": "Gerar e-mail breve e executivo para disparo manual do painel selecionado.",
+        "trigger_type": "manual",
+        "bypass_dedup": True,
+        **_filter_audit_context(panel),
     }
 
     service = WebhookNotificationService(settings)
-    service.send_scheduled(
+    accepted = service.send_scheduled(
         {"id": panel.id, "name": panel.name, "file_name": panel.file_name, "hash": sha256},
         {"manual": "email"},
         payload=payload,
         context={"panel_id": panel.id, "panel_name": panel.name, "file_name": panel.file_name},
     )
+    if accepted is False:
+        raise HTTPException(status_code=502, detail="O webhook recusou o envio manual. Nenhum envio foi confirmado.")
     return {
         "status": "queued",
         "recipients": len(authorized_contacts),
@@ -610,6 +876,11 @@ async def test_read_panel_object(
     client = QlikEngineClient(settings)
     try:
         client.open_doc(panel.qlik_app_id)
+        client.clear_all()
+        selections = resolve_dynamic_filter_tokens((panel.filter_config or {}).get("selections") or [])
+        final_active_selections = (
+            client.apply_selections(selections, validate_activation=True) if selections else []
+        )
         object_type = (record.object_type or "").lower()
         value = client.get_kpi_value(record.object_id) if object_type == "kpi" else client.get_hypercube_data(record.object_id)
         record.last_read_at = datetime.now(timezone.utc)
@@ -620,8 +891,17 @@ async def test_read_panel_object(
             "value": value,
             "last_read_at": record.last_read_at,
             "object_type": record.object_type,
+            "final_active_selections": final_active_selections,
             "message": "Leitura realizada com sucesso." if value else "Objeto lido, mas nenhum valor foi retornado.",
         }
+    except QlikSelectionError as exc:
+        logger.warning(
+            "Filtro não aplicado no teste de objeto panel_id=%s object_id=%s error=%s",
+            panel_id,
+            record.object_id,
+            exc,
+        )
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Falha ao ler objeto Qlik panel_id=%s object_id=%s", panel_id, record.object_id)
         raise HTTPException(
@@ -664,6 +944,7 @@ async def update_contact(contact_id: int, payload: ContactPatch, db: Session = D
 @api.post("/contacts/{contact_id}/test-send")
 async def test_contact_send(
     contact_id: int,
+    send_request: ConfirmedSendRequest,
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db_session),
 ) -> dict[str, Any]:
@@ -678,6 +959,11 @@ async def test_contact_send(
         "sha256": "test",
         "diff": {"added": [], "removed": [], "changed": []},
         "semantic_diff": ["Mensagem de teste enviada pela interface administrativa."],
+        "trigger_type": "test",
+        "bypass_dedup": True,
+        "filter_config": {},
+        "resolved_filter_config": {},
+        "applied_selections": [],
         "authorized_contacts": [
             {
                 "contact_id": contact.id,
@@ -750,7 +1036,7 @@ async def delete_permission(permission_id: int, db: Session = Depends(get_db_ses
 @api.get("/notification-rules")
 async def list_notification_rules(db: Session = Depends(get_db_session)) -> list[dict[str, Any]]:
     rules = db.execute(select(PanelNotificationRule).order_by(PanelNotificationRule.panel_id)).scalars().all()
-    return [_rule_payload(item) for item in rules]
+    return [_rule_payload(item, db) for item in rules]
 
 
 @api.post("/notification-rules")
@@ -765,7 +1051,7 @@ async def create_notification_rule(payload: NotificationRuleIn, db: Session = De
             setattr(record, key, value)
     db.commit()
     db.refresh(record)
-    return _rule_payload(record)
+    return _rule_payload(record, db)
 
 
 @api.patch("/notification-rules/{panel_id}")
@@ -782,12 +1068,13 @@ async def update_notification_rule(
         setattr(rule, key, value)
     db.commit()
     db.refresh(rule)
-    return _rule_payload(rule)
+    return _rule_payload(rule, db)
 
 
 @api.post("/notification-rules/{panel_id}/test")
 async def test_notification_rule(
     panel_id: int,
+    send_request: ConfirmedSendRequest,
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db_session),
 ) -> dict[str, str]:
@@ -802,6 +1089,10 @@ async def test_notification_rule(
         .where(ContactPanelPermission.is_active.is_(True))
         .where(Contact.is_active.is_(True))
     ).scalars().all()
+    if send_request.contact_id is not None:
+        contacts = [item for item in contacts if item.id == send_request.contact_id]
+    if not contacts:
+        raise HTTPException(status_code=400, detail="Nenhum destinatario ativo foi selecionado para o teste.")
     service = WebhookNotificationService(settings)
     payload = {
         "panel": {"id": panel.id, "name": panel.name, "file_name": panel.file_name, "hash": "test"},
@@ -810,6 +1101,9 @@ async def test_notification_rule(
         "sha256": "test",
         "diff": {"added": [], "removed": [], "changed": []},
         "semantic_diff": ["Teste manual de regra de notificacao."],
+        "trigger_type": "test",
+        "bypass_dedup": True,
+        **_filter_audit_context(panel),
         "notification_channel": getattr(rule, "channel", None),
         "rule_object_id": getattr(rule, "object_id", None),
         "authorized_contacts": [
@@ -833,6 +1127,7 @@ async def list_notifications(
     contact_id: Optional[int] = None,
     status_value: Optional[str] = Query(default=None, alias="status"),
     channel: Optional[str] = None,
+    trigger_type: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     db: Session = Depends(get_db_session),
@@ -847,6 +1142,8 @@ async def list_notifications(
         conditions.append(NotificationDelivery.status == status_value)
     if channel:
         conditions.append(NotificationDelivery.channel == channel)
+    if trigger_type:
+        conditions.append(NotificationDelivery.trigger_type == trigger_type)
     if date_from:
         try:
             conditions.append(NotificationDelivery.created_at >= datetime.fromisoformat(date_from))

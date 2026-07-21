@@ -1,6 +1,17 @@
 from __future__ import annotations
 
-from api.webhook import WebhookPayload, _extract_object_rows, _render_objects_table_simple
+from api.webhook import (
+    WebhookPayload,
+    _build_whatsapp_text,
+    _extract_object_rows,
+    _is_manual_notification,
+    _is_public_content,
+    _professional_summary,
+    _public_insights,
+    _reference_label,
+    _render_email_body,
+    _render_objects_table_simple,
+)
 from configs.settings import load_settings
 
 
@@ -159,3 +170,74 @@ def test_render_objects_table_simple_renders_pivot_html_preview():
     assert "228:15" in html
     assert "[IN] - Acao de Contorno" in html
     assert "column_4" not in html
+
+
+def test_manual_email_content_hides_generic_or_technical_insights():
+    payload = WebhookPayload(
+        panel={"id": 1, "name": "PMO - Gestão de Projetos", "file_name": "PMO.qvf", "hash": "manual-email"},
+        triggered_at="2026-07-20T17:11:00Z",
+        hash="manual-email",
+        sha256="manual-email",
+        diff={},
+        semantic_diff=[
+            "Disparo manual de e-mail do painel PMO - Gestão de Projetos.",
+            "Métrica 'baseline' mudou de objeto para objeto.",
+        ],
+        trigger_type="manual",
+    )
+
+    public_insights = _public_insights(payload.semantic_diff)
+    summary = _professional_summary(payload.panel.display_name)
+    html = _render_email_body(
+        panel_name=payload.panel.display_name,
+        summary=summary,
+        objects_section="<h2>Indicadores do painel</h2><table></table>",
+        insights=[],
+        reference=_reference_label(payload),
+        timestamp="2026-07-20 14:11",
+    )
+
+    assert _is_manual_notification(payload) is True
+    assert public_insights == []
+    assert "Update: PMO - Gestão de Projetos" in html
+    assert "Segue o acompanhamento atualizado" in html
+    assert "conforme os filtros configurados para o período atual" in html
+    assert "Indicadores do painel" in html
+    assert "Referência: envio manual | 2026-07-20 14:11" in html
+    assert "O que mudou" not in html
+    assert "Principais observações" not in html
+    assert "Disparo manual" not in html
+    assert "baseline" not in html
+
+
+def test_relevant_insights_use_professional_section_title():
+    insight = "A receita aumentou 12% em relação ao período anterior."
+    html = _render_email_body(
+        panel_name="Financeiro",
+        summary="A receita apresentou evolução no período.",
+        objects_section="",
+        insights=[insight],
+        reference="envio automático",
+        timestamp="2026-07-20 14:11",
+    )
+
+    assert _is_public_content(insight) is True
+    assert "Principais observações" in html
+    assert insight in html
+    assert "insights recebidos" not in html
+
+
+def test_whatsapp_content_uses_public_summary_and_discreet_reference():
+    text = _build_whatsapp_text(
+        "PMO - Gestão de Projetos",
+        "Este relatório apresenta os indicadores atualizados conforme os filtros configurados.",
+        "",
+        "envio manual",
+        "2026-07-20 14:11",
+    )
+
+    assert "Segue o acompanhamento atualizado" in text
+    assert "Referência: envio manual | 2026-07-20 14:11" in text
+    assert "Hash:" not in text
+    assert "Mudancas:" not in text
+    assert "baseline" not in text

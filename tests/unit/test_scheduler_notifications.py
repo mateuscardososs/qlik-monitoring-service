@@ -133,6 +133,40 @@ def test_scheduled_daily_triggers_webhook(test_env):
     assert refreshed_rule.last_sent_at is not None
 
 
+def test_scheduler_captures_fresh_semantic_snapshot_before_sending(test_env, monkeypatch):
+    settings = load_settings()
+    _setup_inmemory_db()
+    session = get_session()
+    panel, _ = _make_panel_with_contact(session)
+    panel.qlik_app_id = "app-pmo"
+    rule = PanelNotificationRule(panel_id=panel.id, frequency="daily", last_sent_at=None)
+    session.add(rule)
+    session.commit()
+
+    captured = {
+        "baseline": {
+            "Horas": {"type": "kpi", "value": {"qText": "12", "qNum": 12}},
+        }
+    }
+    monkeypatch.setattr("src.qlik.scheduler.QlikEngineClient", lambda _settings: object())
+    monkeypatch.setattr("src.qlik.scheduler._is_rule_due", lambda candidate, _now: candidate.panel_id == panel.id)
+    monkeypatch.setattr(
+        "src.qlik.scheduler.capture_semantic_snapshot",
+        lambda panel_id, _client: captured if panel_id == panel.id else {},
+    )
+    fake_service = FakeNotificationService()
+
+    run_scheduled_notifications(
+        settings=settings,
+        session_factory=get_session,
+        engine_client=None,
+        notification_service=fake_service,
+    )
+
+    assert len(fake_service.scheduled_calls) == 1
+    assert fake_service.scheduled_calls[0]["payload"]["semantic_snapshot"] == captured
+
+
 def test_scheduled_recent_daily_does_not_trigger(test_env):
     settings = load_settings()
     _setup_inmemory_db()

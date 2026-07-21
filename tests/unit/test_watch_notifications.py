@@ -57,6 +57,9 @@ def test_process_once_reaches_engine_even_when_interval_blocks_notification(test
             self.send_if_no_change = False
             self.last_sent_at = datetime.now(timezone.utc)
             self.interval_seconds = 3600
+            self.frequency = "on_change_only"
+            self.notifications_paused = False
+            self.last_checked_at = None
 
     class FakePanel:
         id = 1
@@ -64,6 +67,8 @@ def test_process_once_reaches_engine_even_when_interval_blocks_notification(test
         file_name = "Panel.qvf"
         qlik_app_id = "app-123"
         min_permission_level = None
+        notifications_paused = False
+        schedule_cron = None
 
     class FakeRepo:
         def __init__(self) -> None:
@@ -123,6 +128,11 @@ def test_process_once_reaches_engine_even_when_interval_blocks_notification(test
     semantic_calls = []
 
     monkeypatch.setattr("qlik.watch.Repo", lambda: repo)
+    monkeypatch.setattr(
+        "qlik.watch.get_notification_control",
+        lambda _session: type("Control", (), {"notifications_paused": False})(),
+    )
+    monkeypatch.setattr("qlik.watch.automatic_pause_reason", lambda *args, **kwargs: None)
     monkeypatch.setattr("qlik.watch.QlikEngineClient", FakeEngine)
     monkeypatch.setattr(
         "qlik.watch.capture_semantic_snapshot",

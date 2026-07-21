@@ -16,11 +16,12 @@ from qlik.engine_client import QlikEngineClient
 from qlik.notification_service import WebhookNotificationService
 from qlik.payload_builder import build_webhook_payload
 from qlik.qlik_client import build_check_result_from_engine_snapshot
-from qlik.semantic_snapshot import capture_semantic_snapshot
+from qlik.semantic_snapshot import capture_semantic_snapshot, resolve_dynamic_filter_tokens
 from qlik.semantic_diff import compute_semantic_diff
 from qlik.scanner import _get_authorized_contacts
 from utils.repo import Repo
 from utils.database import PanelObject, get_session, init_engine
+from utils.notification_control import automatic_pause_reason, get_notification_control
 from utils.system_status import finish_run, start_run
 
 logger = logging.getLogger("watch_engine")
@@ -107,10 +108,13 @@ def _rule_object_is_active(repo: Repo, panel_id: int, object_id: str | None) -> 
 
 def _should_fire(rule, now: datetime) -> bool:
     """Verifica se já passou o intervalo mínimo para disparar de novo."""
+    interval_seconds = int(getattr(rule, "interval_seconds", 0) or 0)
+    if interval_seconds <= 0:
+        return True
     if rule.last_sent_at is None:
         return True
     delta = (now - rule.last_sent_at).total_seconds()
-    return delta >= (rule.interval_seconds or 0)
+    return delta >= interval_seconds
 
 
 def _rule_decision_details(rule, now: datetime) -> Dict[str, Any]:
@@ -160,6 +164,10 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
     run_error = None
 
     try:
+        control = get_notification_control(repo.session)
+        if control.notifications_paused:
+            logger.info("Watcher verificado, mas notificacoes automaticas estao pausadas globalmente")
+            return
         rules = repo.get_notification_rules()
         now = datetime.now(timezone.utc)
 
@@ -169,6 +177,26 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
         )
 
         for rule, panel in rules:
+            if str(getattr(rule, "frequency", "") or "").lower() != "on_change_only":
+                logger.info(
+                    "Regra ignorada pelo watcher; frequencia pertence ao scheduler",
+                    extra={"panel_id": panel.id, "frequency": getattr(rule, "frequency", None)},
+                )
+                continue
+            if getattr(panel, "schedule_cron", None):
+                logger.info(
+                    "Regra ignorada pelo watcher; painel possui cron prioritario",
+                    extra={"panel_id": panel.id, "schedule_cron": panel.schedule_cron},
+                )
+                continue
+            rule.last_checked_at = now
+            pause_reason = automatic_pause_reason(repo.session, panel=panel, rule=rule)
+            if pause_reason:
+                logger.info(
+                    "Regra verificada, mas notificacao esta pausada",
+                    extra={"panel_id": panel.id, "panel_name": panel.name, "pause_reason": pause_reason},
+                )
+                continue
             rule_object_id = str(getattr(rule, "object_id", "") or "").strip() or None
             if not _rule_object_is_active(repo, panel.id, rule_object_id):
                 logger.info(
@@ -230,7 +258,7 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                     semantic_diff = compute_semantic_diff(previous_semantic, semantic_snapshot)
                     repo.upsert_semantic_snapshot(panel.id, semantic_snapshot)
             except Exception as exc:
-                logger.warning(
+                logger.error(
                     "Falha ao capturar snapshot semantico (filtros)",
                     extra={
                         "panel_id": panel.id,
@@ -238,6 +266,7 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                         "error": str(exc),
                     },
                 )
+                continue
             finally:
                 if engine_sem:
                     try:
@@ -307,6 +336,7 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                 )
                 continue
 
+            resolved_filters = resolve_dynamic_filter_tokens(panel.filter_config or {})
             payload = build_webhook_payload(
                 check_result,
                 authorized_contacts,
@@ -314,6 +344,12 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                 semantic_diff=semantic_diff,
                 notification_channel=getattr(rule, "channel", None),
                 rule_object_id=rule_object_id,
+                notification_rule_id=rule.panel_id,
+                reference_period=f"change:{check_result.sha256}",
+                trigger_type="watcher",
+                filter_config=panel.filter_config,
+                resolved_filter_config=resolved_filters,
+                applied_selections=resolved_filters.get("selections") or [],
             )
             logger.info(
                 "Payload semantico preparado para webhook panel_id=%s semantic_top_keys=%s baseline_keys=%s scenario_names=%s",
@@ -332,7 +368,7 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
             )
 
             try:
-                service.send_on_change(
+                sent = service.send_on_change(
                     {"id": panel.id, "name": panel.name, "file_name": panel.file_name, "hash": check_result.sha256},
                     check_result.diff,
                     payload=payload,
@@ -342,8 +378,14 @@ def process_once(settings: Settings, service: WebhookNotificationService) -> Non
                 # erro já logado no serviço
                 continue
 
-            rule.last_sent_at = now
-            repo.session.add(rule)
+            if sent is not False:
+                rule.last_sent_at = now
+                repo.session.add(rule)
+            else:
+                logger.error(
+                    "Webhook rejeitou notificacao; last_sent_at nao foi atualizado",
+                    extra={"panel_id": panel.id, "panel_name": panel.name},
+                )
 
         try:
             repo.session.commit()

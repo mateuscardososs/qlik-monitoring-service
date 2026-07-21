@@ -186,3 +186,21 @@ def test_resolve_dynamic_filter_tokens_keeps_fixed_values_and_replaces_date_toke
     assert resolved["selections"][0]["values"] == ["2026", "fixo"]
     assert resolved["selections"][1]["values"] == ["Jul", "Julho"]
     assert resolved["scenarios"][0]["selections"][0]["values"] == ["2026"]
+
+
+def test_resolve_previous_period_tokens_across_year_boundary():
+    resolved = resolve_dynamic_filter_tokens(
+        {
+            "selections": [
+                {"field": "Ano", "values": ["**PREVIOUS_YEAR**"]},
+                {
+                    "field": "Mes",
+                    "values": ["**PREVIOUS_MONTH_SHORT**", "**PREVIOUS_MONTH_NAME**"],
+                },
+            ]
+        },
+        now=datetime(2026, 1, 5),
+    )
+
+    assert resolved["selections"][0]["values"] == ["2025"]
+    assert resolved["selections"][1]["values"] == ["Dez", "Dezembro"]

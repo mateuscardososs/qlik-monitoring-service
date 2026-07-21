@@ -88,6 +88,11 @@ class Settings(BaseSettings):
     # Configurações do Scanner
     watch_mode: str = Field(default="polling", alias="WATCH_MODE")
     poll_interval: int = Field(default=30, alias="POLL_INTERVAL", ge=1)
+    notification_dedup_window_minutes: int = Field(
+        default=60,
+        alias="NOTIFICATION_DEDUP_WINDOW_MINUTES",
+        ge=1,
+    )
     default_min_permission: PermissionLevel = Field(
         default=PermissionLevel.NIVEL3, alias="DEFAULT_MIN_PERMISSION"
     )

@@ -56,6 +56,7 @@ class PanelIn(BaseModel):
     schedule_cron: Optional[str] = None
     filter_config: Optional[dict[str, Any]] = None
     is_active: bool = True
+    notifications_paused: bool = True
 
     @field_validator("name", "file_name")
     @classmethod
@@ -75,6 +76,7 @@ class PanelPatch(BaseModel):
     schedule_cron: Optional[str] = None
     filter_config: Optional[dict[str, Any]] = None
     is_active: Optional[bool] = None
+    notifications_paused: Optional[bool] = None
 
 
 class PanelObjectIn(BaseModel):
@@ -166,6 +168,7 @@ class NotificationRuleIn(BaseModel):
     cron_expression: Optional[str] = None
     send_if_no_change: bool = False
     is_active: bool = True
+    notifications_paused: bool = True
 
     @field_validator("object_id", "cron_expression", mode="before")
     @classmethod
@@ -197,6 +200,7 @@ class NotificationRulePatch(BaseModel):
     cron_expression: Optional[str] = None
     send_if_no_change: Optional[bool] = None
     is_active: Optional[bool] = None
+    notifications_paused: Optional[bool] = None
 
     @field_validator("object_id", "cron_expression", mode="before")
     @classmethod
@@ -232,3 +236,18 @@ class DeliveryOut(BaseModel):
     error: Optional[str]
     attempts: int
     created_at: datetime
+
+
+class ConfirmedSendRequest(BaseModel):
+    confirmed: bool = False
+    contact_id: Optional[int] = None
+
+    @model_validator(mode="after")
+    def _require_confirmation(self) -> "ConfirmedSendRequest":
+        if not self.confirmed:
+            raise ValueError("Confirme explicitamente o envio antes de continuar.")
+        return self
+
+
+class NotificationControlPatch(BaseModel):
+    notifications_paused: bool

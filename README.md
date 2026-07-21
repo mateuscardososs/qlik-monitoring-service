@@ -36,14 +36,20 @@ docker compose run --rm migrator
 ```
 
 Fluxo pela tela:
-1. Entre em `/admin` e faca login.
-2. Cadastre um painel em **Paineis** com nome, `file_name` e `qlik_app_id`.
-3. Use **Testar Qlik** para validar a conexao com o app.
-4. Em **Objetos**, escolha o painel e use **Buscar no Qlik** para importar objetos.
-5. Cadastre contatos em **Contatos** com telefone, e-mail e canal preferido.
-6. Em **Recebimento**, vincule contatos ao painel.
-7. Em **Regras**, configure frequencia, intervalo, objeto e canal.
-8. Acompanhe entregas em **Historico** e processos em **Status**.
+1. Entre em `/admin`, faca login e ative o **Modo configuracao** no Dashboard.
+2. Cadastre ou edite um painel em **Paineis** com nome, identificador interno e ID do app Qlik.
+3. Use **Testar Qlik** e **Validar filtros** antes de liberar notificacoes.
+4. Em **Objetos**, escolha o painel, use **Buscar no Qlik** e importe os indicadores desejados.
+5. Cadastre contatos em **Contatos** e abra **Paineis e horarios** para definir seus recebimentos.
+6. Em **Recebimento**, revise nivel, resumo, canal e status de cada vinculo.
+7. Em **Regras**, configure frequencia, intervalo, objeto e canal. Uma regra por painel e suportada nesta versao.
+8. Faca um envio manual para apenas um contato de teste.
+9. Revise **Historico**, desative o modo configuracao e acompanhe o primeiro envio automatico.
+
+Filtros dinamicos aceitos:
+- `**CURRENT_YEAR**`, `**CURRENT_MONTH_SHORT**` e `**CURRENT_MONTH_NAME**` para o periodo atual.
+- `**PREVIOUS_YEAR**`, `**PREVIOUS_MONTH_SHORT**` e `**PREVIOUS_MONTH_NAME**` para o fechamento anterior.
+- A tela de paineis permite listar campos, buscar valores reais e validar o JSON sem salvar alteracoes.
 
 Regras e canais:
 - Regra inativa, painel inativo ou objeto inativo nao executa.
@@ -55,12 +61,24 @@ Diagnostico:
 - `docker compose ps` mostra se `web`, `watcher` e `scheduler` estao em execucao.
 - `docker compose logs -f web watcher scheduler` mostra falhas de webhook, Qlik e envio.
 - A tela **Status** mostra ultimas execucoes registradas em `system_runs`.
-- A tela **Historico** mostra quem recebeu, por qual canal, quando e se houve erro.
+- A tela **Historico** mostra quem recebeu, por qual canal, origem, filtros resolvidos e resposta resumida do provedor.
+- Em erro de Qlik, use **Listar campos**, busque o valor real e execute **Validar filtros**.
+- Em erro de e-mail/WhatsApp/Gemini, confira **Status**, depois `podman compose logs --tail 200 web`.
 
 Seguranca:
 - `ADMIN_SECRET_KEY` e obrigatorio e separado de `SCANNER_TOKEN`.
 - O cookie admin usa `SameSite=Lax`; em producao/HTTPS tambem deve usar `secure`.
 - A protecao CSRF e basica para uso interno. Publique a area admin somente em rede confiavel ou atras de VPN/proxy autenticado.
+
+### Boas praticas de operacao
+
+- Ative o **Modo configuracao** antes de cadastrar muitos contatos, recebimentos ou regras.
+- Novos paineis e regras iniciam pausados; valide tudo antes de reativar.
+- Faca o primeiro envio apenas para o seu contato e confirme painel, filtros, canal e destinatario no modal.
+- Valide campos e valores do Qlik antes de ativar uma regra gerencial.
+- Confira o Historico depois do primeiro disparo e investigue estados `Erro` ou `Deduplicado`.
+- Use tokens `CURRENT` para acompanhamento corrente e `PREVIOUS` para fechamento do mes anterior.
+- Mantenha o admin atras de VPN ou proxy interno e use HTTPS com `ADMIN_COOKIE_SECURE=true`.
 
 Pipeline em Python 3.11+ que monitora arquivos `.qvf`, calcula diffs estruturados, resume mudanças com Gemini e envia notificações por WhatsApp Cloud API e e-mail. Inclui scanner, webhook FastAPI, agendador e scripts utilitários.
 
@@ -127,9 +145,10 @@ appwpp/
 
 ## Execução com Docker
 1. Garanta `.env` preenchido; para containers use `QVF_DIR=/app/qvf`.
-2. Suba tudo:  
-   `docker-compose up --build`
-3. O volume `QVF_HOST_PATH` é montado em `/app/qvf` e o SQLite fica em `sqlite_data`.
+2. Suba tudo com `docker compose up -d --build` ou `podman compose up -d --build`.
+3. Confirme com `podman compose ps -a`; o migrator deve terminar com código `0`.
+4. O Postgres usa o volume persistente `postgres_data`; QVFs e certificados são montados somente para leitura.
+5. Consulte logs com `podman compose logs --tail 200 migrator web scheduler watcher`.
 
 ## Scripts Úteis
 - `python scripts/init_db.py` — cria o banco conforme `DATABASE_URL`.
@@ -152,7 +171,14 @@ appwpp/
 
 ## Agendamento
 - Preencha `schedule_cron` no painel (ex.: `0 8 * * *` para 8h UTC diariamente). O scheduler usa `croniter` e grava `last_scheduled_notification_at` após cada envio.
-- Se não houver `schedule_cron`, continuam valendo as regras de `panel_notification_rules` (frequency/interval_seconds), usadas também pelo watcher para notificações por alteração.
+- Se não houver `schedule_cron`, o scheduler processa regras periódicas (`daily`, `weekly`, `monthly` e `interval`). O watcher processa apenas regras `on_change_only`, evitando que os dois serviços enviem a mesma regra.
+
+### Segurança operacional de notificações
+
+- Novos painéis e regras são criados com notificações pausadas. Ative somente após concluir objetos, contatos e recebimentos.
+- O Dashboard oferece o **Modo configuração**, que pausa scheduler e watcher para todo o sistema. Também é possível pausar por painel ou regra.
+- `NOTIFICATION_DEDUP_WINDOW_MINUTES` define a janela anti-spam (padrão: `60`). Envios automáticos equivalentes no mesmo período são bloqueados antes de chamar e-mail/WhatsApp.
+- Envios manuais exigem confirmação e permitem escolher um único destinatário ou todos os contatos autorizados.
 
 ## Testes
 - Unitários: `PYTHONPATH=./src pytest tests/unit`

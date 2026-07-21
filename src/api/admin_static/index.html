@@ -4,13 +4,13 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Qlik Monitor Admin</title>
-    <link rel="stylesheet" href="/admin/static/admin.css?v=20260714-dynamic-filters" />
+    <link rel="stylesheet" href="/admin/static/admin.css?v=20260720-enterprise" />
   </head>
   <body>
     <main id="login" class="login-shell">
       <form class="login-card" id="login-form">
-        <h1>Qlik Monitor</h1>
-        <p>Área administrativa interna</p>
+        <div class="brand-lockup"><span class="brand-mark">QM</span><div><h1>Qlik Monitor</h1><p>Operação e notificações</p></div></div>
+        <div class="login-heading"><h2>Acesso administrativo</h2><p>Entre com sua conta interna para gerenciar os painéis monitorados.</p></div>
         <label>Usuário<input name="username" autocomplete="username" required /></label>
         <label>Senha<input name="password" type="password" autocomplete="current-password" required /></label>
         <button type="submit">Entrar</button>
@@ -20,10 +20,11 @@
 
     <main id="app" class="app-shell hidden">
       <aside class="sidebar">
-        <div>
-          <strong>Qlik Monitor</strong>
-          <span id="admin-user"></span>
+        <div class="sidebar-brand">
+          <span class="brand-mark">QM</span>
+          <div><strong>Qlik Monitor</strong><span>Admin interno</span></div>
         </div>
+        <p class="nav-label">Navegação</p>
         <nav>
           <button data-view="dashboard" class="active">Dashboard</button>
           <button data-view="panels">Painéis</button>
@@ -34,19 +35,21 @@
           <button data-view="history">Histórico</button>
           <button data-view="status">Status</button>
         </nav>
-        <button id="logout" class="secondary">Sair</button>
+        <div class="sidebar-user"><span class="user-avatar">A</span><div><strong id="admin-user"></strong><small>Administrador</small></div><button id="logout" class="ghost">Sair</button></div>
       </aside>
 
       <section class="content">
-        <header>
-          <h2 id="view-title">Dashboard</h2>
-          <button id="refresh" class="secondary">Atualizar</button>
+        <header class="topbar">
+          <div><span class="eyebrow">Área administrativa</span><h2 id="view-title">Dashboard</h2><p id="view-subtitle">Visão geral da operação e dos envios.</p></div>
+          <div class="topbar-actions"><div id="service-indicators" class="service-indicators"></div><button id="refresh" class="secondary">Atualizar</button></div>
         </header>
         <div id="notice"></div>
         <section id="view"></section>
       </section>
     </main>
 
-    <script src="/admin/static/admin.js?v=20260714-dynamic-filters"></script>
+    <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+    <script src="/admin/static/admin.js?v=20260720-enterprise"></script>
   </body>
 </html>

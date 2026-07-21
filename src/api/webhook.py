@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import smtplib
-from datetime import datetime, timezone
+import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anyio
 import httpx
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import IntegrityError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from api.admin import bootstrap_admin, router as admin_router
@@ -172,6 +176,13 @@ class WebhookPayload(BaseModel):
     notification_channel: Optional[str] = None
     rule_object_id: Optional[str] = None
     instrucoes: Optional[str] = None
+    trigger_type: Optional[str] = None
+    notification_rule_id: Optional[int] = None
+    reference_period: Optional[str] = None
+    bypass_dedup: bool = False
+    filter_config: Optional[Dict[str, Any]] = None
+    resolved_filter_config: Optional[Dict[str, Any]] = None
+    applied_selections: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 # ----------------------------- Segurança -------------------------------- #
@@ -229,6 +240,82 @@ def build_prompt_from_insights(
     if extra:
         prompt += f"\nInstruções adicionais:\n{extra}"
     return prompt
+
+
+_NON_PUBLIC_CONTENT_MARKERS = (
+    "disparo manual",
+    "mensagem de teste",
+    "teste manual",
+    "nenhum insight",
+    "sem detalhes adicionais",
+    "alteracoes recentes registradas",
+    "consulte o diff",
+    "baseline",
+    "mudou de objeto para objeto",
+    "fallback",
+    "gemini",
+    "stack trace",
+    "traceback",
+    "exception",
+    "erro tecnico",
+    "manifest",
+    "crc",
+)
+
+
+def _normalize_public_text(value: Any) -> str:
+    normalized = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(char for char in normalized if not unicodedata.combining(char)).casefold().strip()
+
+
+def _is_public_content(value: Any) -> bool:
+    normalized = _normalize_public_text(value)
+    return bool(normalized) and not any(marker in normalized for marker in _NON_PUBLIC_CONTENT_MARKERS)
+
+
+def _public_insights(changes: List[str]) -> List[str]:
+    result: List[str] = []
+    seen: set[str] = set()
+    for change in changes:
+        text = str(change or "").strip()
+        normalized = _normalize_public_text(text)
+        if not _is_public_content(text) or normalized in seen:
+            continue
+        seen.add(normalized)
+        result.append(text)
+    return result
+
+
+def _is_manual_notification(payload: WebhookPayload) -> bool:
+    if _normalize_public_text(payload.trigger_type) == "manual":
+        return True
+    if _normalize_public_text(payload.hash).startswith("manual-"):
+        return True
+    return any("disparo manual" in _normalize_public_text(item) for item in payload.semantic_diff)
+
+
+def _reference_label(payload: WebhookPayload) -> str:
+    trigger_type = _normalize_public_text(payload.trigger_type)
+    if _is_manual_notification(payload):
+        return "envio manual"
+    if trigger_type == "test":
+        return "envio de teste"
+    return "envio automático"
+
+
+def _professional_summary(panel_name: str) -> str:
+    return (
+        f"Este relatório apresenta os indicadores atualizados do painel {panel_name}, "
+        "conforme os filtros configurados para o período atual."
+    )
+
+
+def _local_timestamp(settings: Settings) -> str:
+    try:
+        return datetime.now(ZoneInfo(settings.tz)).strftime("%Y-%m-%d %H:%M")
+    except ZoneInfoNotFoundError:
+        logger.warning("Timezone invalido; usando UTC", extra={"panel_id": "-", "panel_name": "-", "hash_prefix": "-"})
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
 def _http_timeout(settings: Settings) -> httpx.Timeout:
@@ -423,27 +510,175 @@ def _record_delivery(
     summary: str,
     message: str,
     settings: Settings,
+    delivery_id: int | None = None,
+    rule_panel_id: int | None = None,
+    reference_period: str | None = None,
+    trigger_type: str | None = None,
+    original_filter_config: Dict[str, Any] | None = None,
+    resolved_filter_config: Dict[str, Any] | None = None,
+    applied_selections: List[Dict[str, Any]] | None = None,
+    dedup_reason: str | None = None,
 ) -> None:
     session = _get_db_session(settings)
     if session is None:
         return
     try:
-        delivery = NotificationDelivery(
-            panel_id=panel_id if panel_id > 0 else None,
-            panel_object_id=panel_object_id,
-            contact_id=_resolve_contact_id(contact, settings),
-            channel=_canonical_channel(channel),
-            status=_delivery_status(result),
-            summary=summary,
-            message=message,
-            error=_delivery_error(result),
-            attempts=int(result.get("attempts") or 1),
-            provider_response=result,
-        )
-        session.add(delivery)
+        delivery = session.get(NotificationDelivery, delivery_id) if delivery_id else None
+        if delivery is None:
+            delivery = NotificationDelivery(
+                panel_id=panel_id if panel_id > 0 else None,
+                panel_object_id=panel_object_id,
+                contact_id=_resolve_contact_id(contact, settings),
+                channel=_canonical_channel(channel),
+                rule_panel_id=rule_panel_id,
+                reference_period=reference_period,
+            )
+            session.add(delivery)
+        delivery.status = _delivery_status(result)
+        delivery.summary = summary
+        delivery.message = message
+        delivery.error = _delivery_error(result)
+        delivery.attempts = int(result.get("attempts") or 1)
+        delivery.provider_response = result
+        delivery.trigger_type = trigger_type
+        delivery.original_filter_config = original_filter_config
+        delivery.resolved_filter_config = resolved_filter_config
+        delivery.applied_selections = applied_selections or []
+        delivery.dedup_reason = dedup_reason
         session.commit()
     except Exception:
         session.rollback()
+        logger.exception(
+            "Falha ao registrar historico de notificacao",
+            extra={"panel_id": panel_id, "panel_name": "-", "hash_prefix": "-"},
+        )
+    finally:
+        session.close()
+
+
+def _claim_automatic_delivery(
+    *,
+    panel_id: int,
+    contact: ContactInfo,
+    channel: str,
+    rule_panel_id: int | None,
+    reference_period: str | None,
+    settings: Settings,
+    bypass_dedup: bool,
+    trigger_type: str | None = None,
+    original_filter_config: Dict[str, Any] | None = None,
+    resolved_filter_config: Dict[str, Any] | None = None,
+    applied_selections: List[Dict[str, Any]] | None = None,
+) -> tuple[bool, int | None]:
+    if bypass_dedup or panel_id <= 0:
+        return True, None
+
+    session = _get_db_session(settings)
+    if session is None:
+        return True, None
+    try:
+        now = datetime.now(timezone.utc)
+        window_minutes = max(int(settings.notification_dedup_window_minutes), 1)
+        cutoff = now - timedelta(minutes=window_minutes)
+        contact_id = _resolve_contact_id(contact, settings)
+        canonical_channel = _canonical_channel(channel)
+        query = session.query(NotificationDelivery).filter(
+            NotificationDelivery.panel_id == panel_id,
+            NotificationDelivery.contact_id == contact_id,
+            NotificationDelivery.channel == canonical_channel,
+            NotificationDelivery.reference_period == reference_period,
+            NotificationDelivery.created_at >= cutoff,
+            NotificationDelivery.status.in_(["pending", "sent"]),
+        )
+        if resolved_filter_config is None:
+            query = query.filter(NotificationDelivery.resolved_filter_config.is_(None))
+        else:
+            query = query.filter(NotificationDelivery.resolved_filter_config == resolved_filter_config)
+        if rule_panel_id is None:
+            query = query.filter(NotificationDelivery.rule_panel_id.is_(None))
+        else:
+            query = query.filter(NotificationDelivery.rule_panel_id == rule_panel_id)
+        if query.first() is not None:
+            dedup_audit = session.query(NotificationDelivery).filter(
+                NotificationDelivery.panel_id == panel_id,
+                NotificationDelivery.contact_id == contact_id,
+                NotificationDelivery.channel == canonical_channel,
+                NotificationDelivery.reference_period == reference_period,
+                NotificationDelivery.created_at >= cutoff,
+                NotificationDelivery.status == "deduplicated",
+            )
+            if resolved_filter_config is None:
+                dedup_audit = dedup_audit.filter(NotificationDelivery.resolved_filter_config.is_(None))
+            else:
+                dedup_audit = dedup_audit.filter(
+                    NotificationDelivery.resolved_filter_config == resolved_filter_config
+                )
+            if rule_panel_id is None:
+                dedup_audit = dedup_audit.filter(NotificationDelivery.rule_panel_id.is_(None))
+            else:
+                dedup_audit = dedup_audit.filter(NotificationDelivery.rule_panel_id == rule_panel_id)
+            if dedup_audit.first() is None:
+                session.add(
+                    NotificationDelivery(
+                        panel_id=panel_id,
+                        contact_id=contact_id,
+                        channel=canonical_channel,
+                        status="deduplicated",
+                        attempts=0,
+                        rule_panel_id=rule_panel_id,
+                        reference_period=reference_period,
+                        trigger_type=trigger_type,
+                        original_filter_config=original_filter_config,
+                        resolved_filter_config=resolved_filter_config,
+                        applied_selections=applied_selections or [],
+                        dedup_reason="recent_equivalent_delivery",
+                    )
+                )
+                session.commit()
+            return False, None
+
+        identity = str(contact_id or contact.email or contact.phone_e164 or "unknown")
+        bucket_seconds = window_minutes * 60
+        bucket = int(now.timestamp()) // bucket_seconds
+        key_source = "|".join(
+            [
+                str(panel_id),
+                str(rule_panel_id or ""),
+                identity,
+                canonical_channel,
+                str(reference_period or ""),
+                json.dumps(resolved_filter_config or {}, ensure_ascii=False, sort_keys=True),
+                str(bucket),
+            ]
+        )
+        delivery = NotificationDelivery(
+            panel_id=panel_id,
+            contact_id=contact_id,
+            channel=canonical_channel,
+            status="pending",
+            attempts=0,
+            rule_panel_id=rule_panel_id,
+            reference_period=reference_period,
+            dedup_key=hashlib.sha256(key_source.encode("utf-8")).hexdigest(),
+            trigger_type=trigger_type,
+            original_filter_config=original_filter_config,
+            resolved_filter_config=resolved_filter_config,
+            applied_selections=applied_selections or [],
+        )
+        session.add(delivery)
+        session.commit()
+        session.refresh(delivery)
+        return True, delivery.id
+    except IntegrityError:
+        session.rollback()
+        return False, None
+    except Exception:
+        session.rollback()
+        logger.exception(
+            "Falha ao reservar envio para deduplicacao",
+            extra={"panel_id": panel_id, "panel_name": "-", "hash_prefix": "-"},
+        )
+        raise
     finally:
         session.close()
 
@@ -1035,7 +1270,53 @@ def _render_objects_table_simple(rows: list[dict[str, Any]]) -> str:
     return header + "".join(body_rows) + footer
 
 
+def _render_email_body(
+    *,
+    panel_name: str,
+    summary: str,
+    objects_section: str,
+    insights: List[str],
+    reference: str,
+    timestamp: str,
+) -> str:
+    safe_panel_name = _escape_html(panel_name)
+    safe_summary = _escape_html(summary).replace("\n", "<br>")
+    insights_section = ""
+    if insights:
+        insight_items = "".join(f"<li>{_escape_html(item)}</li>" for item in insights[:5])
+        insights_section = f"<h2>Principais observações</h2><ul>{insight_items}</ul>"
+
+    return (
+        "<html><body style=\"font-family:Arial,sans-serif; color:#1f2937; line-height:1.5;\">"
+        f"<h1 style=\"font-size:22px;\">Update: {safe_panel_name}</h1>"
+        f"<p>Segue o acompanhamento atualizado do painel <strong>{safe_panel_name}</strong>.</p>"
+        f"<h2>Resumo</h2><p>{safe_summary}</p>"
+        f"{objects_section}"
+        f"{insights_section}"
+        f"<hr><p><small>Referência: {_escape_html(reference)} | {_escape_html(timestamp)}</small></p>"
+        "</body></html>"
+    )
+
+
 # ----------------------------- WhatsApp -------------------------------- #
+def _build_whatsapp_text(
+    panel_name: str,
+    summary: str,
+    observations: str,
+    reference: str,
+    timestamp: str,
+) -> str:
+    parts = [
+        f"Update: *{panel_name}*",
+        f"Segue o acompanhamento atualizado do painel {panel_name}.",
+        f"Resumo:\n{summary}",
+    ]
+    if observations:
+        parts.append(f"Principais observações:\n{observations}")
+    parts.append(f"Referência: {reference} | {timestamp}")
+    return "\n\n".join(parts)
+
+
 def _whatsapp_headers(settings: Settings) -> Optional[Dict[str, str]]:
     token = (settings.meta_permanent_token or "").strip()
     phone_id = (settings.meta_phone_number_id or "").strip()
@@ -1118,8 +1399,8 @@ async def send_whatsapp_text(
     to_e164: str,
     panel_name: str,
     resumo: str,
-    top3: str,
-    hash_curto: str,
+    observations: str,
+    reference: str,
     ts_local: str,
     context: Dict[str, Any],
     settings: Settings,
@@ -1130,7 +1411,7 @@ async def send_whatsapp_text(
         logger.info("Pulando WhatsApp (sem credenciais validas)", extra=log_context)
         return {"status": "skipped_missing_whatsapp_credentials"}
 
-    body_text = f"Update: *{panel_name}*\n\nMudancas:\n{top3}\n\nResumo:\n{resumo}\n\nHash:{hash_curto} | {ts_local}"
+    body_text = _build_whatsapp_text(panel_name, resumo, observations, reference, ts_local)
     if len(body_text) > 4096:
         body_text = f"{body_text[:4090]}..."
 
@@ -1246,20 +1527,29 @@ async def enviar(
     context = {"panel_id": panel.id, "panel_name": panel_name, "hash_prefix": (hash_hex[:7] or "-")}
     logger.info("Processando notificacao", extra=context)
 
-    prompt = build_prompt_from_insights(panel, payload.semantic_diff, payload.instrucoes)
-    resumo = await call_gemini(prompt, context, settings)
-    if not resumo:
-        resumo = f"Alteracoes recentes registradas para {panel_name}. Consulte o diff detalhado."
-
     changes = summarize_diff(payload.diff)
     if payload.semantic_diff:
         changes = payload.semantic_diff + changes
-    top_lines = "\n".join(f"- {item}" for item in changes[:3]) or "- Sem detalhes adicionais"
+    internal_top_lines = "\n".join(f"- {item}" for item in changes[:3]) or "- Sem detalhes adicionais"
     if len(changes) > 3:
-        top_lines += f"\n(+{len(changes) - 3} itens adicionais)"
+        internal_top_lines += f"\n(+{len(changes) - 3} itens adicionais)"
 
-    hash_curto = hash_hex[:7] if hash_hex else "-"
-    ts_local = datetime.now().strftime("%Y-%m-%d %H:%M")
+    manual_notification = _is_manual_notification(payload)
+    relevant_insights = _public_insights(changes)
+    generated_summary = None
+    if relevant_insights and not manual_notification:
+        prompt = build_prompt_from_insights(panel, relevant_insights, payload.instrucoes)
+        candidate_summary = await call_gemini(prompt, context, settings)
+        if candidate_summary and _is_public_content(candidate_summary):
+            generated_summary = candidate_summary.strip()
+
+    resumo = generated_summary or _professional_summary(panel_name)
+    visible_insights = relevant_insights[:5] if generated_summary and not manual_notification else []
+    public_observations = "\n".join(f"- {item}" for item in visible_insights)
+    template_observations = public_observations or "Indicadores atualizados conforme os filtros configurados."
+
+    reference = _reference_label(payload)
+    ts_local = _local_timestamp(settings)
 
     wa_ok = _has_whatsapp_credentials(settings)
     if not wa_ok:
@@ -1273,17 +1563,50 @@ async def enviar(
     deliveries: List[Dict[str, Any]] = []
     for contact in contacts:
         results: Dict[str, Any] = {}
+        delivery_results: Dict[str, Dict[str, Any]] = {}
+        reservation_ids: Dict[str, int | None] = {}
         selected_channels = _channels_for_contact(contact, payload.notification_channel)
 
+        def reserve(channel: str) -> bool:
+            allowed, delivery_id = _claim_automatic_delivery(
+                panel_id=panel.id,
+                contact=contact,
+                channel=channel,
+                rule_panel_id=payload.notification_rule_id,
+                reference_period=payload.reference_period,
+                settings=settings,
+                bypass_dedup=payload.bypass_dedup,
+                trigger_type=payload.trigger_type,
+                original_filter_config=payload.filter_config,
+                resolved_filter_config=payload.resolved_filter_config,
+                applied_selections=payload.applied_selections,
+            )
+            if allowed:
+                reservation_ids[channel] = delivery_id
+                return True
+            logger.info(
+                "Envio ignorado por deduplicacao.",
+                extra={**context, "channel": channel, "contact_id": contact.contact_id},
+            )
+            results[channel] = {"status": "deduplicated", "reason": "recent_equivalent_delivery"}
+            return False
+
         # WhatsApp
-        if "whatsapp" in selected_channels and contact.phone_e164 and wa_ok:
-            template_vars = [panel_name, top_lines, resumo[:900], hash_curto, ts_local]
+        if "whatsapp" in selected_channels and contact.phone_e164 and wa_ok and reserve("whatsapp"):
+            template_vars = [panel_name, template_observations, resumo[:900], reference, ts_local]
             template_result = await send_whatsapp_template(contact.phone_e164, template_vars, context, settings)
             template_result["attempts"] = 1
             results["whatsapp_template"] = template_result
             if template_result.get("status") != "ok":
                 text_result = await send_whatsapp_text(
-                    contact.phone_e164, panel_name, resumo[:1000], top_lines, hash_curto, ts_local, context, settings
+                    contact.phone_e164,
+                    panel_name,
+                    resumo[:1000],
+                    public_observations,
+                    reference,
+                    ts_local,
+                    context,
+                    settings,
                 )
                 text_result["attempts"] = 2
                 text_result["template_result"] = template_result
@@ -1301,22 +1624,25 @@ async def enviar(
                 "user_message": "Contato sem telefone para envio por WhatsApp.",
             }
 
+        whatsapp_result = results.get("whatsapp_text_fallback") or results.get("whatsapp_template")
+        if isinstance(whatsapp_result, dict):
+            delivery_results["whatsapp"] = whatsapp_result
+
         # Email
-        if "email" in selected_channels and contact.email:
+        if "email" in selected_channels and contact.email and reserve("email"):
             subject = f"Update: {panel_name}"
 
             object_rows = _extract_object_rows(payload, settings)
             objects_table = _render_objects_table_simple(object_rows) if object_rows else ""
             objects_section = f"<h2>Indicadores do painel</h2>{objects_table}" if objects_table else ""
 
-            body_html = (
-                "<html><body>"
-                f"<p>Segue uma atualização do painel <strong>{panel_name}</strong>.</p>"
-                f"<h2>Resumo</h2><p>{resumo.replace(chr(10), '<br>')}</p>"
-                f"{objects_section}"
-                f"<h2>O que mudou (insights recebidos)</h2><pre>{top_lines}</pre>"
-                f"<hr><p><small>Referência: {hash_curto} | {ts_local}</small></p>"
-                "</body></html>"
+            body_html = _render_email_body(
+                panel_name=panel_name,
+                summary=resumo,
+                objects_section=objects_section,
+                insights=visible_insights,
+                reference=reference,
+                timestamp=ts_local,
             )
             results["email"] = await send_email_notification(contact.email, subject, body_html, context, settings)
         elif "email" in selected_channels and not contact.email:
@@ -1326,19 +1652,30 @@ async def enviar(
                 "user_message": "Contato sem e-mail para envio por e-mail.",
             }
 
+        email_result = results.get("email")
+        if isinstance(email_result, dict) and email_result.get("status") != "deduplicated":
+            delivery_results["email"] = email_result
+
+        if delivery_results:
+            for channel_name, result in delivery_results.items():
+                _record_delivery(
+                    panel_id=panel.id,
+                    panel_object_id=panel_object_pk,
+                    contact=contact,
+                    channel=channel_name,
+                    result=result,
+                    summary=resumo,
+                    message=internal_top_lines,
+                    settings=settings,
+                    delivery_id=reservation_ids.get(channel_name),
+                    rule_panel_id=payload.notification_rule_id,
+                    reference_period=payload.reference_period,
+                    trigger_type=payload.trigger_type,
+                    original_filter_config=payload.filter_config,
+                    resolved_filter_config=payload.resolved_filter_config,
+                    applied_selections=payload.applied_selections,
+                )
         if results:
-            for channel_name, result in results.items():
-                if isinstance(result, dict):
-                    _record_delivery(
-                        panel_id=panel.id,
-                        panel_object_id=panel_object_pk,
-                        contact=contact,
-                        channel=channel_name,
-                        result=result,
-                        summary=resumo,
-                        message=top_lines,
-                        settings=settings,
-                    )
             deliveries.append({"contact_info": {"phone": contact.phone_e164, "email": contact.email}, "results": results})
 
     logger.info("Processamento concluido", extra=context)

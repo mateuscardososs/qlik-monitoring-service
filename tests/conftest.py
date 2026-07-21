@@ -36,6 +36,7 @@ def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Path,
     monkeypatch.setenv("SCANNER_TOKEN", "test-token")
     monkeypatch.setenv("LOG_FORMAT", "plain")
     monkeypatch.setenv("WATCH_MODE", "polling")
+    monkeypatch.setenv("ADMIN_SECRET_KEY", "test-admin-secret-key")
 
     load_settings.cache_clear()
     _reset_database_state()
